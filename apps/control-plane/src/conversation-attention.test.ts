@@ -90,6 +90,40 @@ describe("conversation attention", () => {
     expect(database.listTaskCenter()[0]).toMatchObject({ unread: false, manualUnread: false });
   });
 
+  it("clears task center entries until their next activity and keeps busy ones and the conversations", () => {
+    const { database } = fixture();
+    const cutoff = "2026-01-01T00:00:00.000Z";
+    const ids = () => database.listTaskCenter(200, cutoff).map((entry) => entry.conversationId).sort();
+    conversation(database, "done");
+    run(database, "done-run", "done", "completed");
+    database.createNotification({ nodeId: "node", conversationId: "done", runId: "done-run", kind: "completed", title: "done", createdAt: at });
+    conversation(database, "quiet");
+    run(database, "quiet-run", "quiet", "failed");
+    conversation(database, "busy");
+    run(database, "busy-run", "busy", "running");
+    expect(ids()).toEqual(["busy", "done", "quiet"]);
+
+    expect(database.clearTaskCenter(["done", "busy", "missing"], later, cutoff)).toEqual({ cleared: ["done"], read: 1 });
+    // Already cleared entries and conversations the task center does not list are not counted again.
+    conversation(database, "ancient", "2025-12-01T00:00:00.000Z");
+    run(database, "ancient-run", "ancient", "completed", "2025-12-01T00:00:00.000Z");
+    expect(database.clearTaskCenter(["done", "ancient"], later, cutoff).cleared).toEqual([]);
+    expect(ids()).toEqual(["busy", "quiet"]);
+    expect(database.getConversation("done")).toMatchObject({ unread: false });
+    expect(database.unreadConversationCounts().unreadCount).toBe(0);
+
+    // A new run brings the entry back.
+    run(database, "done-next", "done", "running", "2026-09-30T03:00:00.000Z");
+    expect(ids()).toEqual(["busy", "done", "quiet"]);
+    expect(database.clearTaskCenter(null, "2026-09-30T04:00:00.000Z", cutoff).cleared).toEqual(["quiet"]);
+    expect(database.clearTaskCenter(null, "2026-09-30T04:30:00.000Z", cutoff).cleared).toEqual([]);
+    expect(ids()).toEqual(["busy", "done"]);
+    // So does marking the conversation unread.
+    database.markConversationUnread("quiet", "2026-09-30T05:00:00.000Z");
+    expect(ids()).toEqual(["busy", "done", "quiet"]);
+    expect(database.getConversation("quiet")).not.toBeNull();
+  });
+
   it("restores old or missing reminders and keeps manual unread through cleanup until read", () => {
     const { database } = fixture();
     const ancient = "2026-01-01T00:00:00.000Z";

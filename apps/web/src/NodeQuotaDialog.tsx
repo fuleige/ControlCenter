@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { formatErrorMessage, readNodeQuota, resetNodeQuota } from "./api";
+import { formatErrorMessage, peekNodeQuota, readNodeQuota, resetNodeQuota } from "./api";
 import { runtimeLabel } from "./conversation-options";
 import { RESET_CREDIT_STATUS, resetDistance, resetOutcomeText, summarizeQuota, type QuotaMeter, type QuotaResetCredit } from "./node-quota";
 import { RuntimeIcon } from "./RuntimeIcon";
+import { BackLayer, useBackLayer } from "./back-navigation";
 import type { NodeQuota, NodeRecord } from "./types";
 
 function fullTime(value: string): string {
@@ -64,12 +65,20 @@ function ResetConfirm({ credit, meters, now, onCancel, onConfirm }: {
 }
 
 /**
- * Opening asks the Control Plane once; it reads the node only when its stored
- * result is stale. Refresh waits for the server's cooldown, shown as a countdown.
+ * Opening shows the stored result at once, then asks the Control Plane to read
+ * the node only when that result is stale, marking the dialog as refreshing.
+ * Refresh waits for the server's cooldown, shown as a countdown.
  */
-export function NodeQuotaDialog({ node, onClose }: { node: NodeRecord; onClose: () => void }) {
+export function NodeQuotaDialog({ node, onClose, onQuota }: {
+  node: NodeRecord;
+  onClose: () => void;
+  /** Each result the dialog receives, so the node list can show quota hints. */
+  onQuota?: (quota: NodeQuota) => void;
+}) {
   const [quota, setQuota] = useState<NodeQuota | null>(null);
   const [loading, setLoading] = useState(true);
+  /** A read of the node is running; the stored result stays on screen meanwhile. */
+  const [refreshing, setRefreshing] = useState(false);
   const [requestError, setRequestError] = useState<string | null>(null);
   const [refreshAt, setRefreshAt] = useState(0);
   const [now, setNow] = useState(Date.now());
@@ -77,8 +86,10 @@ export function NodeQuotaDialog({ node, onClose }: { node: NodeRecord; onClose: 
   const [redeemingId, setRedeemingId] = useState<string | null>(null);
   const mounted = useRef(false);
   const opened = useRef(false);
+  useBackLayer(confirming !== null, () => setConfirming(null), BackLayer.nestedDialog);
 
   function apply(next: NodeQuota) {
+    onQuota?.(next);
     const receivedAt = Date.now();
     setQuota(next);
     setNow(receivedAt);
@@ -90,10 +101,25 @@ export function NodeQuotaDialog({ node, onClose }: { node: NodeRecord; onClose: 
     // One open sends one request, even when StrictMode replays this effect.
     if (!opened.current) {
       opened.current = true;
-      readNodeQuota(node.id, false)
-        .then((next) => { if (mounted.current) apply(next); })
-        .catch((reason) => { if (mounted.current) setRequestError(formatErrorMessage(reason, "读取额度")); })
-        .finally(() => { if (mounted.current) setLoading(false); });
+      void (async () => {
+        let stored: NodeQuota | null = null;
+        try {
+          stored = await peekNodeQuota(node.id);
+          if (mounted.current) { apply(stored); setLoading(false); }
+        } catch {
+          // An older Control Plane cannot peek; the open request below answers instead.
+        }
+        if (!mounted.current || stored && !stored.openWillRead && !stored.reading) return;
+        setRefreshing(true);
+        try {
+          const next = await readNodeQuota(node.id, false);
+          if (mounted.current) apply(next);
+        } catch (reason) {
+          if (mounted.current) setRequestError(formatErrorMessage(reason, "读取额度"));
+        } finally {
+          if (mounted.current) { setRefreshing(false); setLoading(false); }
+        }
+      })();
     }
     return () => { mounted.current = false; };
   }, [node.id]);
@@ -116,14 +142,14 @@ export function NodeQuotaDialog({ node, onClose }: { node: NodeRecord; onClose: 
   }, [confirming, onClose]);
 
   async function refresh() {
-    setLoading(true);
+    setRefreshing(true);
     setRequestError(null);
     try {
       apply(await readNodeQuota(node.id, true));
     } catch (reason) {
       setRequestError(formatErrorMessage(reason, "刷新额度"));
     } finally {
-      setLoading(false);
+      setRefreshing(false);
     }
   }
 
@@ -142,7 +168,7 @@ export function NodeQuotaDialog({ node, onClose }: { node: NodeRecord; onClose: 
 
   const summary = quota?.report ? summarizeQuota(quota.report) : null;
   const waitSeconds = Math.max(0, Math.ceil((refreshAt - now) / 1000));
-  const busy = loading || redeemingId !== null;
+  const busy = loading || refreshing || redeemingId !== null;
   const refreshBlocked = !quota?.online ? "节点离线时无法刷新"
     : !quota.supported ? "需升级节点 Agent 才能查询额度"
       : waitSeconds > 0 ? `${waitSeconds} 秒后可再次刷新` : "";
@@ -166,19 +192,21 @@ export function NodeQuotaDialog({ node, onClose }: { node: NodeRecord; onClose: 
         <header className="node-quota-head">
           <div>
             <h2 id="node-quota-title"><RuntimeIcon runtime={node.runtime} size={14} />{node.name} · {runtimeLabel(node)} 额度</h2>
-            <small title={account || undefined}>{account || (loading && !quota ? "正在读取账号…" : "账号信息未知")}</small>
+            <small title={account || undefined}>{account || ((loading || refreshing) && !summary ? "正在读取账号…" : "账号信息未知")}</small>
           </div>
+          {refreshing && <span className="node-quota-refreshing" aria-hidden="true"><i />刷新中</span>}
           <button type="button" className="node-quota-close" aria-label="关闭额度窗口" onClick={onClose}>×</button>
         </header>
 
-        <div className="node-quota-body" aria-busy={busy}>
+        <div className="node-quota-body" aria-busy={busy} data-refreshing={refreshing && Boolean(quota?.report) ? "true" : undefined}>
           {requestError && <p className="node-quota-alert">{requestError}</p>}
+          {refreshing && quota?.report && <p className="node-quota-refresh-note" role="status">正在刷新额度，下方为上次查询的结果{quota.succeededAt ? `（${ago(quota.succeededAt, now)}）` : ""}</p>}
           {quota && !quota.online && <p className="node-quota-notice">节点离线{quota.report ? "，以下为最后一次有效查询的数据" : "，暂无额度数据"}</p>}
           {quota && !quota.supported && !quota.report && <p className="node-quota-notice">该节点的 Agent 版本不支持额度查询，请升级 Agent 后再试</p>}
           {quota?.error && quota.attemptedAt && (
             <p className="node-quota-alert">查询失败（{fullTime(quota.attemptedAt)}）：{quota.error}{quota.report ? "。以下为最后一次有效查询的数据" : ""}</p>
           )}
-          {loading && !quota && !requestError && <p className="node-quota-loading">正在读取额度…</p>}
+          {(loading || refreshing) && !quota?.report && !requestError && <p className="node-quota-loading">{refreshing ? "正在刷新额度…" : "正在读取额度…"}</p>}
           {summary?.notApplicable && <p className="node-quota-notice">{summary.notApplicable}</p>}
           {summary && summary.meters.length > 0 && (
             <ul className="node-quota-meters">
@@ -253,7 +281,7 @@ export function NodeQuotaDialog({ node, onClose }: { node: NodeRecord; onClose: 
               : quota ? "暂无有效数据" : ""}
           </small>
           <button type="button" className="primary-button" disabled={busy || Boolean(refreshBlocked)} title={refreshBlocked || "重新查询节点额度"} onClick={() => void refresh()}>
-            {loading && quota ? "查询中…" : waitSeconds > 0 && quota?.online && quota.supported ? `刷新（${waitSeconds}s）` : "刷新"}
+            {refreshing ? "刷新中…" : waitSeconds > 0 && quota?.online && quota.supported ? `刷新（${waitSeconds}s）` : "刷新"}
           </button>
         </footer>
       </section>

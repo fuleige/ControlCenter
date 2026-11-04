@@ -14,6 +14,9 @@ import { FileTransferAction, type DirectAvailability } from './FileTransferActio
 
 export default function NodeToolsPage({ nodeId, mode }: { nodeId: string; mode: 'terminal' | 'files' }) {
   const [name, setName] = useState(nodeId); const [error, setError] = useState(''); const [ready, setReady] = useState(false);
+  // Terminals opened from a conversation start in its workspace.
+  const [workspaceId] = useState(() => new URLSearchParams(window.location.search).get('workspace')?.trim() || null);
+  const [workspaceSupported, setWorkspaceSupported] = useState(false);
   useEffect(() => {
     let active = true;
     void Promise.all([toolInfo(nodeId), api<{ data: Array<{ id: string; name: string }> }>('/api/nodes')]).then(([info, nodes]) => {
@@ -21,13 +24,13 @@ export default function NodeToolsPage({ nodeId, mode }: { nodeId: string; mode: 
       setName(nodes.data.find((node) => node.id === nodeId)?.name || nodeId);
       if (!info.online) setError('节点当前离线，请在节点上线后重新打开');
       else if (!info[mode === 'terminal' ? 'terminal' : 'files']) setError('需升级 Agent 才能使用此功能');
-      else setReady(true);
+      else { setWorkspaceSupported(Boolean(info.terminalWorkspace)); setReady(true); }
     }).catch((reason) => { if (active) setError(formatErrorMessage(reason, '读取节点')); });
     return () => { active = false; };
   }, [nodeId, mode]);
   return <main className={`node-tools-page ${mode === 'terminal' ? 'terminal-page' : 'files-page'}`}>
     {error ? <section className="node-tools-route-message"><ToolIcon name={mode === 'terminal' ? 'terminal' : 'folder'} /><h1>{name} · {mode === 'terminal' ? '终端' : '节点文件'}</h1><p role="alert" className="node-tools-error">{error}</p><div><button type="button" className="node-tool-button" onClick={() => window.location.assign('/')}><ToolIcon name="back" />返回控制中心</button><button type="button" className="node-tool-button node-tool-button-primary" onClick={() => window.location.reload()}>重新打开</button></div></section>
-      : !ready ? <section className="node-tools-route-message"><p role="status">正在连接节点…</p></section> : mode === 'terminal' ? <TerminalPage nodeId={nodeId} name={name} /> : <FilesPage nodeId={nodeId} name={name} />}
+      : !ready ? <section className="node-tools-route-message"><p role="status">正在连接节点…</p></section> : mode === 'terminal' ? <TerminalPage nodeId={nodeId} name={name} workspaceId={workspaceSupported ? workspaceId : null} workspaceUnsupported={Boolean(workspaceId) && !workspaceSupported} /> : <FilesPage nodeId={nodeId} name={name} />}
   </main>;
 }
 function clipboardFailureReason(reason: unknown): string {
@@ -39,7 +42,7 @@ function clipboardFailureReason(reason: unknown): string {
   const detail = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : '';
   return detail.trim().slice(0, 180) || '浏览器未提供具体错误原因';
 }
-function TerminalPage({ nodeId, name }: { nodeId: string; name: string }) {
+function TerminalPage({ nodeId, name, workspaceId, workspaceUnsupported }: { nodeId: string; name: string; workspaceId: string | null; workspaceUnsupported: boolean }) {
   const container = useRef<HTMLDivElement>(null); const connection = useRef<WebSocket | null>(null);
   const terminalInstance = useRef<XtermTerminal | null>(null); const terminalEnded = useRef(false);
   const fullscreenRequestId = useRef(0);
@@ -47,6 +50,12 @@ function TerminalPage({ nodeId, name }: { nodeId: string; name: string }) {
   const [status, setStatus] = useState('正在启动终端…'); const [user, setUser] = useState(''); const [cwd, setCwd] = useState(''); const [ended, setEnded] = useState(false);
   const [fullscreen, setFullscreen] = useState(false); const [screenError, setScreenError] = useState('');
   const [copyNotice, setCopyNotice] = useState<{ success: boolean; message: string } | null>(null);
+  const [workspaceNotice, setWorkspaceNotice] = useState(workspaceUnsupported);
+  useEffect(() => {
+    if (!workspaceNotice) return;
+    const timer = window.setTimeout(() => setWorkspaceNotice(false), 10_000);
+    return () => window.clearTimeout(timer);
+  }, [workspaceNotice]);
   useEffect(() => {
     if (!copyNotice) return;
     const timer = window.setTimeout(() => setCopyNotice(null), copyNotice.success ? 2000 : 6000);
@@ -114,7 +123,7 @@ function TerminalPage({ nodeId, name }: { nodeId: string; name: string }) {
       const socket = new WebSocket(socketUrl(`/api/node-tools/nodes/${encodeURIComponent(nodeId)}/terminal`)); connection.current = socket;
       let opened = false;
       const send = (value: unknown) => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(value)); };
-      socket.onopen = () => send({ action: 'open', cols: terminal.cols, rows: terminal.rows });
+      socket.onopen = () => send({ action: 'open', cols: terminal.cols, rows: terminal.rows, ...(workspaceId ? { workspaceId } : {}) });
       socket.onmessage = (message) => {
         if (!active || terminalEnded.current) return;
         try {
@@ -165,9 +174,9 @@ function TerminalPage({ nodeId, name }: { nodeId: string; name: string }) {
       dispose = () => { window.removeEventListener('beforeunload', confirmLeaving); window.removeEventListener('pagehide', close); close(); resize.disconnect(); input.dispose(); selection.dispose(); terminal.dispose(); terminalInstance.current = null; connection.current = null; };
     }).catch((reason) => { if (active) finishTerminal(formatErrorMessage(reason, '加载终端')); });
     return () => { active = false; dispose?.(); };
-  }, [nodeId, keyboard]);
+  }, [nodeId, keyboard, workspaceId]);
   return <><header className="node-terminal-toolbar">
-    <div className="node-terminal-identity"><ToolIcon name="terminal" /><h1 title={name}>{name}</h1>{user && <span className="node-terminal-user" title="Agent 系统用户">{user}</span>}</div>
+    <div className="node-terminal-identity"><ToolIcon name="terminal" /><h1 title={name}>{name}</h1>{user && <span className="node-terminal-user" title="Agent 系统用户">{user}</span>}{cwd && <span className="node-terminal-cwd" title={`启动目录：${cwd}`}><bdi dir="ltr">{cwd}</bdi></span>}</div>
     <span role="status" title={status} data-state={ended ? 'ended' : status === '已连接' ? 'online' : 'connecting'} className={`node-tool-connection ${ended ? 'node-tool-ended' : ''}`}><i aria-hidden="true" />{status}</span>
     <div className="node-terminal-controls">
       <details className="node-tool-info"><summary aria-label="终端信息" title="启动目录与使用说明"><ToolIcon name="info" /></summary><div className="node-tool-info-popover"><strong>终端信息</strong><dl><dt>系统用户</dt><dd>{user || '等待节点确认'}</dd><dt>启动目录</dt><dd>{cwd || '等待节点确认'}</dd></dl><p>遇到快捷键与浏览器冲突时，请使用 Google Chrome（谷歌浏览器），并点击本页面的“全屏”按钮。全屏后，Ctrl+W、Esc 优先交给终端。</p><p>终端运行期间，关闭标签页、刷新或跳转会要求浏览器确认；选择取消后可继续使用终端。</p><p>关闭、刷新或断线后终端结束，无法接回；请先保存编辑内容。终端使用上述系统用户的正常 Shell 权限。</p></div></details>
@@ -176,6 +185,7 @@ function TerminalPage({ nodeId, name }: { nodeId: string; name: string }) {
     </div>
   </header><div className="node-terminal-notifications">
     {screenError && <p className="node-terminal-toast" role="alert">{screenError}</p>}
+    {workspaceNotice && <p className="node-terminal-toast" role="status">该节点的 Agent 版本不支持按工作空间打开终端，已在默认目录打开；升级 Agent 后生效</p>}
     {copyNotice && <p className="node-terminal-toast node-terminal-copy-toast" role={copyNotice.success ? 'status' : 'alert'} data-state={copyNotice.success ? 'success' : 'error'}>{copyNotice.message}</p>}
   </div>
     <div className={`node-terminal ${ended ? 'node-terminal-ended' : ''}`} aria-label={ended ? '终端输出（已结束，只读）' : '交互终端'} ref={container} />

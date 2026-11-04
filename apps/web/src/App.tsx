@@ -14,7 +14,8 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
-import { NodeToolButtons } from "./NodeToolButtons";
+import { NodeToolButtons, openNodeTerminal } from "./NodeToolButtons";
+import { ToolIcon } from "./node-tools-ui";
 import { NodeQuotaDialog } from "./NodeQuotaDialog";
 import { runtimeDefaults, runtimeLabel, supportsFastMode } from "./conversation-options";
 import { OutputSpeed } from "./OutputSpeed";
@@ -63,6 +64,7 @@ import {
   listNodeWorkspaces,
   listPendingApprovals,
   markAllNotificationsRead,
+  clearTaskCenter,
   markConversationRead,
   markConversationUnread,
   loginAdmin,
@@ -99,6 +101,7 @@ import type {
   EnrollmentToken,
   GlobalSettings,
   Message,
+  NodeQuota,
   NodeRecord,
   ReasoningEffort,
   Run,
@@ -108,6 +111,8 @@ import type {
   WorkspaceFileDescriptor,
 } from "./types";
 import { AttentionStateVersions } from "./attention-state";
+import { BackLayer, useBackLayer } from "./back-navigation";
+import { agentUpgradeTarget, contextLevel, quotaAlert, recordConnections, unstableReconnects, type QuotaAlert } from "./status-levels";
 import { RefreshScheduler } from "./refresh-scheduler";
 
 type MobilePane = "nodes" | "conversations" | "chat";
@@ -128,6 +133,7 @@ const nodesCollapsedStorageKey = "controller-center:nodes-collapsed";
 const historyCollapsedStorageKey = "controller-center:history-collapsed";
 const streamRevisionStorageKey = "controller-center:stream-revision";
 const browserSessionStorageKey = "controller-center:browser-session";
+const quotaSnapshotsStorageKey = "controller-center:quota-snapshots";
 const enrollmentRefreshIntervalMs = 10_000;
 const connectedSafetySyncIntervalMs = 60_000;
 const disconnectedFallbackSyncIntervalMs = 10_000;
@@ -240,9 +246,8 @@ function ConversationUsageBar({
 }) {
   if (draft) return null;
   const contextWindow = usage?.modelContextWindow ?? null;
-  const contextPercent = usage && contextWindow
-    ? Math.max(0, Math.round(usage.contextTokens / contextWindow * 100))
-    : null;
+  const context = usage && contextWindow ? contextLevel(usage.contextTokens, contextWindow) : null;
+  const contextPercent = context?.percent ?? null;
   const exact = (value: number | null | undefined) => value === null || value === undefined ? "尚未获取" : `${value.toLocaleString("zh-CN")} Token`;
   const active = Boolean(compaction && ["queued", "dispatching", "running", "recovering"].includes(compaction.status));
   const label = compaction?.status === "queued"
@@ -260,14 +265,21 @@ function ConversationUsageBar({
     <section className={`conversation-usage ${usage ? "" : "pending"}`} aria-label="当前会话 Token 使用情况">
       <span title={[exact(usage?.totalTokens), ...(usage?.outputTokens !== undefined ? [`累计输出：${exact(usage.outputTokens)}`] : []), ...(usage?.reasoningOutputTokens !== undefined ? [`其中推理：${exact(usage.reasoningOutputTokens)}`] : [])].join("\n")}><small>总计</small><strong>{compactTokenCount(usage?.totalTokens)}</strong></span>
       <span title={exact(contextWindow)}><small>窗口</small><strong>{compactTokenCount(contextWindow)}</strong></span>
-      <span title={usage && contextWindow ? `${usage.contextTokens.toLocaleString("zh-CN")} / ${contextWindow.toLocaleString("zh-CN")} Token` : "尚未获取"}>
+      <span
+        className={`context-usage context-${context?.level ?? "unknown"}`}
+        title={usage && contextWindow
+          ? `${usage.contextTokens.toLocaleString("zh-CN")} / ${contextWindow.toLocaleString("zh-CN")} Token\n占用 60% 起提示偏高，80% 起提示将满并建议压缩`
+          : "尚未获取"}
+      >
         <small>占用</small><strong>{contextPercent === null ? "--" : `${contextPercent}%`}</strong>
+        {context && context.level !== "normal" && <em>{context.level === "critical" ? "将满" : "偏高"}</em>}
+        {context && <i className="context-meter" aria-hidden="true"><b style={{ width: `${Math.min(100, context.percent)}%` }} /></i>}
       </span>
       <button
         type="button"
         className={`compact-button ${recommended ? "recommended" : ""} ${compaction?.status === "failed" ? "failed" : ""}`}
         disabled={disabled || active}
-        title={active ? "上下文压缩正在进行" : "概括当前有效上下文以释放空间"}
+        title={active ? "上下文压缩正在进行" : recommended ? "上下文将满，建议压缩：概括当前有效上下文以释放空间" : "概括当前有效上下文以释放空间"}
         onClick={onRequestCompact}
       >
         {active && <i aria-hidden="true" />}{label}
@@ -370,11 +382,14 @@ export function mergedConversationDetail(
 }
 
 const animatedStatuses = new Set(["creating", "queued", "dispatching", "running", "recovering"]);
+/** States that wait for a person; they pulse in amber so they stand out from ordinary work. */
+const attentionStatuses = new Set(["waiting_approval", "waiting_user"]);
 
 function StatusBadge({ status }: { status: string }) {
   return (
     <span className={`status status-${status}`}>
       {animatedStatuses.has(status) && <i className="status-spinner" aria-hidden="true" />}
+      {attentionStatuses.has(status) && <i className="status-attention" aria-hidden="true" />}
       {statusText[status] ?? status}
     </span>
   );
@@ -393,6 +408,7 @@ function WorkspaceConcurrencyDialog({
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  useBackLayer(true, () => { if (busy) return false; onCancel(); }, BackLayer.dialog);
   return (
     <div className="compact-confirm-backdrop" role="presentation">
       <section className="compact-confirm workspace-concurrency-confirm" role="dialog" aria-modal="true" aria-labelledby="workspace-concurrency-title">
@@ -1772,6 +1788,13 @@ function WorkspaceFilePage({ fileId }: { fileId: string }) {
   );
 }
 
+function quotaAlertText(alert: QuotaAlert): string {
+  const resets = alert.meter.resetsAt
+    ? `，${new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(alert.meter.resetsAt))} 重置`
+    : "";
+  return `额度${alert.level === "critical" ? "即将用尽" : "偏高"}：${alert.meter.label}已用 ${Math.round(alert.meter.percent)}%${resets}（${relativeTime(alert.succeededAt)}查询的结果，点击查看或刷新）`;
+}
+
 function NodePanel({
   nodes,
   selectedId,
@@ -1785,6 +1808,11 @@ function NodePanel({
   onOpenSwitcher,
   onOpenTasks,
   onOpenSettings,
+  terminalWorkspace,
+  onCloseMobile,
+  quotaAlerts,
+  reconnects,
+  onQuota,
 }: {
   nodes: NodeRecord[];
   selectedId: string | null;
@@ -1798,6 +1826,15 @@ function NodePanel({
   onOpenSwitcher: () => void;
   onOpenTasks: () => void;
   onOpenSettings: () => void;
+  /** Where the selected node's terminal opens: the workspace of the conversation on screen. */
+  terminalWorkspace: { id: string; name: string } | null;
+  /** Closes the node drawer on phones. */
+  onCloseMobile: () => void;
+  /** Quota windows near their limit, from results this browser has seen. */
+  quotaAlerts: Record<string, QuotaAlert>;
+  /** Reconnects within ten minutes, for nodes whose connection is unstable. */
+  reconnects: Record<string, number>;
+  onQuota: (quota: NodeQuota) => void;
 }) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
@@ -1806,6 +1843,7 @@ function NodePanel({
   const [quotaNodeId, setQuotaNodeId] = useState<string | null>(null);
   const closeQuota = useCallback(() => setQuotaNodeId(null), []);
   const quotaNode = quotaNodeId ? nodes.find((node) => node.id === quotaNodeId) ?? null : null;
+  useBackLayer(quotaNode !== null, closeQuota, BackLayer.dialog);
 
   async function saveName(event: FormEvent, node: NodeRecord) {
     event.preventDefault();
@@ -1828,6 +1866,11 @@ function NodePanel({
         <div className="brand-mark">CC</div>
         <div className="brand-copy"><strong>Controller Center</strong><span>Codex / Claude 节点控制台</span></div>
       </div>
+      <div className="mobile-pane-title">
+        <span>切换节点</span>
+        <small>{nodes.filter((node) => node.status === "online").length} 在线</small>
+        <button className="icon-button" type="button" onClick={onCloseMobile} aria-label="收起节点列表">×</button>
+      </div>
       <button
         className="sidebar-toggle node-toggle"
         type="button"
@@ -1842,17 +1885,25 @@ function NodePanel({
         {nodes.map((node) => {
           const nodeAttention = nodeUnreadCounts[node.id] ?? 0;
           return (
-          <div className={`node-entry ${!collapsed && selectedId === node.id ? "node-entry-with-tools" : ""}`} key={node.id}>
+          <div className={`node-entry ${selectedId === node.id ? "node-entry-with-tools" : ""}`} key={node.id}>
             <div className="node-row">
               <button className={`node-card ${selectedId === node.id ? "selected" : ""}`} onClick={() => onSelect(node)}>
                 <span className={`node-identity ${node.permissionMode === "danger-full-access" ? "full-access" : ""}`} title={`${node.name} · ${runtimeLabel(node)}${node.accessMode === "revoked" ? " · 已撤销" : ""}${node.permissionMode === "danger-full-access" ? " · 全权限" : ""}`}>{nodeShortLabel(node.name)}<span className="node-identity-runtime"><RuntimeIcon runtime={node.runtime} size={10} /></span></span>
-                <span className={`presence ${node.status}`} />
+                <span
+                  className={`presence ${node.status} ${node.status === "online" && reconnects[node.id] ? "unstable" : ""}`}
+                  title={node.status !== "online"
+                    ? `离线 · 最后在线 ${relativeTime(node.lastSeenAt)}`
+                    : reconnects[node.id] ? `连接不稳定：10 分钟内重连 ${reconnects[node.id]} 次` : "在线"}
+                />
                 <span className="node-main">
                   <span className="node-title"><strong>{node.name}</strong>
                     {node.accessMode === "revoked" && <em className="node-revoked-badge" title="接入凭证已撤销，Agent 无法再连接；可在设置 → 节点接入中删除该节点">已撤销</em>}
                     {node.accessMode !== "revoked" && node.permissionMode === "danger-full-access" && <em className="node-permission-badge" title={`此节点启动时启用了 --yolo，${runtimeLabel(node)} 操作不经过审批或沙箱`}>全权限</em>}
+                    {node.status === "online" && reconnects[node.id] && <em className="node-unstable-badge" title={`10 分钟内重连 ${reconnects[node.id]} 次，请检查节点网络`}>不稳定</em>}
                   </span>
-                  <small><RuntimeIcon runtime={node.runtime} />{runtimeLabel(node)} · {node.platform} · {node.arch}</small>
+                  <small className="node-meta"><RuntimeIcon runtime={node.runtime} />{runtimeLabel(node)} · {node.platform} · {node.arch}
+                    {node.accessMode !== "revoked" && agentUpgradeTarget(node.agentVersion) && <em className="node-upgrade-badge" role="img" aria-label="可升级" title={`可升级：Agent v${node.agentVersion} → v${agentUpgradeTarget(node.agentVersion)}；在“设置 → 节点接入”下载对应系统的安装包`}>↑</em>}
+                  </small>
                 </span>
                 <span className="node-load">{node.activeRuns}/{node.maxConcurrentRuns}</span>
                 {nodeAttention > 0 && <span className="node-unread-badge" aria-label={`${nodeAttention} 个未读会话`}>{nodeAttention > 9 ? "9+" : nodeAttention}</span>}
@@ -1871,8 +1922,9 @@ function NodePanel({
                   <PencilIcon />
                 </button>
                 <button
-                  className="row-action quota-action"
-                  title={node.capabilities?.includes("quota_read_v1") ? "查看额度" : "需升级 Agent 才能查询额度"}
+                  className={`row-action quota-action ${node.capabilities?.includes("quota_read_v1") && quotaAlerts[node.id] ? `quota-${quotaAlerts[node.id]!.level}` : ""}`}
+                  title={!node.capabilities?.includes("quota_read_v1") ? "需升级 Agent 才能查询额度"
+                    : quotaAlerts[node.id] ? quotaAlertText(quotaAlerts[node.id]!) : "查看额度"}
                   aria-label={`查看 ${node.name} 的额度`}
                   disabled={!node.capabilities?.includes("quota_read_v1")}
                   onClick={() => setQuotaNodeId(node.id)}
@@ -1881,7 +1933,7 @@ function NodePanel({
                 </button>
               </div>
             </div>
-            {!collapsed && selectedId === node.id && <NodeToolButtons nodeId={node.id} online={node.status === "online"} />}
+            {selectedId === node.id && <NodeToolButtons nodeId={node.id} online={node.status === "online"} workspace={terminalWorkspace} />}
             {editingId === node.id && (
               <form className="node-rename" onSubmit={(event) => void saveName(event, node)}>
                 <div className="node-rename-head">
@@ -1911,7 +1963,7 @@ function NodePanel({
         )})}
         {nodes.length === 0 && <div className="empty compact">还没有 Agent 注册到控制中心。</div>}
       </div>
-      {quotaNode && <NodeQuotaDialog key={quotaNode.id} node={quotaNode} onClose={closeQuota} />}
+      {quotaNode && <NodeQuotaDialog key={quotaNode.id} node={quotaNode} onClose={closeQuota} onQuota={onQuota} />}
       <div className="node-footer">
         <button type="button" onClick={onOpenSwitcher} title="快速切换节点或会话"><SearchIcon /><span>快速切换</span><kbd>⌘K</kbd></button>
         <button className={taskCenterActive ? "active" : ""} type="button" onClick={onOpenTasks} title="全局任务中心"><BellIcon /><span>任务中心</span>{unreadCount > 0 && <b>{unreadCount > 99 ? "99+" : unreadCount}</b>}</button>
@@ -1933,6 +1985,7 @@ function ConversationPanel({
   onUpdate,
   onMarkUnread,
   onBack,
+  onSwitchNode,
   collapsed,
   onToggleCollapsed,
   query,
@@ -1954,7 +2007,9 @@ function ConversationPanel({
   onDelete: (conversation: Conversation) => Promise<void>;
   onUpdate: (conversation: Conversation, input: { title?: string; pinned?: boolean }) => Promise<void>;
   onMarkUnread: (conversation: Conversation) => Promise<void>;
+  /** Closes the history drawer on phones. */
   onBack: () => void;
+  onSwitchNode: () => void;
   collapsed: boolean;
   onToggleCollapsed: () => void;
   query: string;
@@ -1974,6 +2029,7 @@ function ConversationPanel({
   const [actionMenuId, setActionMenuId] = useState<string | null>(null);
   const [actionMenuPosition, setActionMenuPosition] = useState({ top: 0, left: 0 });
   const [markingUnreadId, setMarkingUnreadId] = useState<string | null>(null);
+  useBackLayer(actionMenuId !== null, () => setActionMenuId(null), BackLayer.dialog);
 
   useEffect(() => {
     setError(null);
@@ -2046,8 +2102,9 @@ function ConversationPanel({
   return (
     <aside className="pane conversations-pane">
       <div className="mobile-pane-title">
-        <button className="icon-button" onClick={onBack} aria-label="返回节点">‹</button>
+        <button className="icon-button" onClick={onBack} aria-label="返回会话">‹</button>
         <span>历史会话</span>
+        <button type="button" className="mobile-switch-node" onClick={onSwitchNode}><NodesIcon />切换节点</button>
       </div>
       <button
         className="sidebar-toggle history-toggle"
@@ -2084,7 +2141,7 @@ function ConversationPanel({
                 </form>
               ) : <>
               <button
-                className={`conversation-card ${selectedId === conversation.id ? "selected" : ""}`}
+                className={`conversation-card ${selectedId === conversation.id ? "selected" : ""} ${approvalCount > 0 || attentionStatuses.has(conversation.latestRunStatus ?? conversation.status) ? "needs-attention" : ""}`}
                 onClick={() => onSelect(conversation)}
               >
                 <span className="conversation-title">{conversation.unread && <b className="conversation-unread-dot" aria-label="未读会话" />}{conversation.pinnedAt && <i title="已置顶">◆</i>}{conversation.title}</span>
@@ -2301,6 +2358,7 @@ function WorkspaceSettings({ nodes, initialNodeId, onChanged }: { nodes: NodeRec
     path?: string;
   } | null>(null);
   const requestRevision = useRef(0);
+  useBackLayer(confirmation !== null, () => { if (busyId) return false; setConfirmation(null); }, BackLayer.dialog);
   const selectedMachine = machines.find((machine) => machine.id === machineId) ?? null;
   const machineOnline = (machine: NodeMachine) => machine.entries.some((node) => node.status === "online");
   // New workspaces are validated by a connected runtime of the machine.
@@ -2510,6 +2568,7 @@ function DeleteNodeDialog({ machine, onCancel, onDeleted }: { machine: NodeMachi
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const nameMatches = typedName.trim() === node.name;
+  useBackLayer(true, () => { if (busy) return false; onCancel(); }, BackLayer.dialog);
 
   useEffect(() => {
     let active = true;
@@ -3036,7 +3095,11 @@ function replyPreviewLabel(preview: string, node: NodeRecord | undefined): strin
   return node ? `${runtimeLabel(node)}：${preview}` : preview;
 }
 
-function TaskCenterPage({ entries, nodes, unreadCount, policy, onBack, onOpen, onMarkAllRead, onRetry }: {
+/** Entries still running or waiting for the user; clearing keeps them. */
+const busyTaskStatuses = new Set(["creating", "queued", "dispatching", "running", "recovering", "waiting_approval", "waiting_user"]);
+
+function TaskCenterPage({ hidden, entries, nodes, unreadCount, policy, onBack, onOpen, onMarkAllRead, onRetry, onClear }: {
+  hidden: boolean;
   entries: TaskCenterEntry[];
   nodes: NodeRecord[];
   unreadCount: number;
@@ -3045,7 +3108,12 @@ function TaskCenterPage({ entries, nodes, unreadCount, policy, onBack, onOpen, o
   onOpen: (entry: TaskCenterEntry) => void;
   onMarkAllRead: () => Promise<void>;
   onRetry: (entry: TaskCenterEntry, allowWorkspaceConcurrency: boolean) => Promise<void>;
+  /** Hides entries (all when no IDs are given) and resolves with how many were cleared. */
+  onClear: (conversationIds?: string[]) => Promise<number>;
 }) {
+  const [selecting, setSelecting] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [notice, setNotice] = useState<string | null>(null);
   const [filter, setFilter] = useState<"all" | "active" | "attention" | "completed">("all");
   const [nodeId, setNodeId] = useState("all");
   const [query, setQuery] = useState("");
@@ -3061,6 +3129,57 @@ function TaskCenterPage({ entries, nodes, unreadCount, policy, onBack, onOpen, o
       || filter === "active" && ["queued", "dispatching", "running", "recovering"].includes(entry.status)
       || filter === "attention" && (entry.unread || ["failed", "waiting_approval", "waiting_user"].includes(entry.status))
       || filter === "completed" && entry.status === "completed"));
+
+  const clearable = (entry: TaskCenterEntry) => !busyTaskStatuses.has(entry.status);
+  const visibleClearable = visible.filter(clearable);
+  // Entries can leave the list while selected; only the ones still listed count.
+  const selected = entries.filter((entry) => selectedIds.has(entry.conversationId) && clearable(entry));
+  const allVisibleSelected = visibleClearable.length > 0 && visibleClearable.every((entry) => selectedIds.has(entry.conversationId));
+  const clearableCount = entries.filter(clearable).length;
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  function stopSelecting(): void {
+    setSelecting(false);
+    setSelectedIds(new Set());
+  }
+  useBackLayer(!hidden && selecting, () => { if (busyAction !== null) return false; stopSelecting(); }, BackLayer.panel);
+
+  function toggleSelected(entry: TaskCenterEntry): void {
+    if (!clearable(entry)) return;
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (next.has(entry.conversationId)) next.delete(entry.conversationId);
+      else next.add(entry.conversationId);
+      return next;
+    });
+  }
+
+  function toggleAllVisible(): void {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      for (const entry of visibleClearable) {
+        if (allVisibleSelected) next.delete(entry.conversationId);
+        else next.add(entry.conversationId);
+      }
+      return next;
+    });
+  }
+
+  async function clearEntries(conversationIds?: string[]): Promise<void> {
+    const count = conversationIds?.length ?? clearableCount;
+    const scope = conversationIds ? `选中的 ${count} 条任务记录` : "任务中心的全部记录";
+    if (!window.confirm(`清除${scope}吗？\n\n只从任务中心移除，不会删除会话；未读记录会标为已读。会话有新的运行或通知时会重新出现。${conversationIds ? "" : "进行中和等待操作的任务会保留。"}`)) return;
+    await runAction(conversationIds ? "clear-selected" : "clear-all", "清除任务记录", async () => {
+      const cleared = await onClear(conversationIds);
+      stopSelecting();
+      setNotice(cleared > 0 ? `已清除 ${cleared} 条任务记录` : "没有可清除的任务记录");
+    });
+  }
 
   async function runAction(key: string, operation: string, action: () => Promise<void>): Promise<void> {
     setBusyAction(key);
@@ -3088,7 +3207,7 @@ function TaskCenterPage({ entries, nodes, unreadCount, policy, onBack, onOpen, o
     }
   }
 
-  return <main className="task-center-page" aria-label="全局任务中心">
+  return <main className="task-center-page" aria-label="全局任务中心" hidden={hidden}>
     <header className="task-center-page-header">
       <button type="button" onClick={onBack} aria-label="返回工作台">‹</button>
       <div><span>跨节点会话概览</span><h1>消息中心</h1><p>每个会话展示一条最新状态，查看运行进度、未读结果和待回看会话。</p></div>
@@ -3109,13 +3228,37 @@ function TaskCenterPage({ entries, nodes, unreadCount, policy, onBack, onOpen, o
           </select>
           <button type="button" disabled={unreadCount === 0 || busyAction !== null} onClick={() => void runAction("read-all", "标记全部通知为已读", onMarkAllRead)}>{busyAction === "read-all" ? "处理中…" : "全部标为已读"}</button>
         </div>
-        <div className="task-center-filters" role="group" aria-label="按状态筛选">
+        {selecting ? <div className="task-center-filters task-center-bulk" role="group" aria-label="批量清除">
+          <label className="task-center-check-all">
+            <input type="checkbox" checked={allVisibleSelected} disabled={visibleClearable.length === 0 || busyAction !== null} onChange={toggleAllVisible} />
+            <span>全选当前列表</span>
+          </label>
+          <span className="task-center-selected-count">已选 {selected.length} 项</span>
+          <div className="task-center-bulk-actions">
+            <button type="button" className="danger" disabled={selected.length === 0 || busyAction !== null} onClick={() => void clearEntries(selected.map((entry) => entry.conversationId))}>{busyAction === "clear-selected" ? "清除中…" : "删除所选"}</button>
+            <button type="button" disabled={busyAction !== null} onClick={stopSelecting}>取消</button>
+          </div>
+        </div> : <div className="task-center-filters" role="group" aria-label="按状态筛选">
           {([['all', '全部'], ['active', '进行中'], ['attention', '需要关注'], ['completed', '已完成']] as const).map(([value, label]) => <button type="button" key={value} className={filter === value ? "active" : ""} onClick={() => setFilter(value)}>{label}</button>)}
-        </div>
+          <div className="task-center-bulk-actions">
+            <button type="button" disabled={clearableCount === 0 || busyAction !== null} title="勾选要从任务中心移除的记录" onClick={() => { setNotice(null); setSelecting(true); }}>选择</button>
+            <button type="button" className="danger" disabled={clearableCount === 0 || busyAction !== null} title="从任务中心移除全部记录，不删除会话" onClick={() => void clearEntries()}>{busyAction === "clear-all" ? "清除中…" : "全部清除"}</button>
+          </div>
+        </div>}
         {error && <div className="task-center-error">{error}</div>}
-        <div className="task-center-list">
-        {visible.map((entry) => <div key={entry.id} className={`task-center-item ${entry.unread ? "unread" : ""}`}>
-          <button type="button" className="task-center-open" onClick={() => onOpen(entry)}>
+        {notice && <div className="task-center-notice" role="status">{notice}</div>}
+        <div className={`task-center-list ${selecting ? "selecting" : ""}`}>
+        {visible.map((entry) => <div key={entry.id} className={`task-center-item ${entry.unread ? "unread" : ""} ${selecting && selectedIds.has(entry.conversationId) && clearable(entry) ? "selected" : ""}`}>
+          {selecting && <input
+            type="checkbox"
+            className="task-center-check"
+            aria-label={`选择 ${entry.conversationTitle}`}
+            title={clearable(entry) ? undefined : "进行中或等待操作的任务不能清除"}
+            checked={clearable(entry) && selectedIds.has(entry.conversationId)}
+            disabled={!clearable(entry) || busyAction !== null}
+            onChange={() => toggleSelected(entry)}
+          />}
+          <button type="button" className="task-center-open" aria-disabled={selecting && !clearable(entry) ? true : undefined} onClick={() => selecting ? toggleSelected(entry) : onOpen(entry)}>
             <i className={`task-state-dot task-state-${entry.status}`} />
             <span className="task-center-main">
               <strong>{entry.conversationTitle}</strong>
@@ -3124,7 +3267,7 @@ function TaskCenterPage({ entries, nodes, unreadCount, policy, onBack, onOpen, o
             </span>
             <span className="task-center-side"><StatusBadge status={entry.status} /><time title={`${entry.runId ? "任务时间" : "会话活动时间"}：${new Date(entry.occurredAt).toLocaleString()}`}>{entry.manualUnread ? "标记于 " : ""}{relativeTime(entry.manualUnreadAt ?? entry.occurredAt)}</time></span>
           </button>
-          {entry.runId && ["failed", "interrupted"].includes(entry.status) && <div className="task-center-actions">
+          {!selecting && entry.runId && ["failed", "interrupted"].includes(entry.status) && <div className="task-center-actions">
             {entry.runId && ["failed", "interrupted"].includes(entry.status) && <button
               type="button"
               className="task-retry"
@@ -3136,7 +3279,7 @@ function TaskCenterPage({ entries, nodes, unreadCount, policy, onBack, onOpen, o
         {visible.length === 0 && <div className="empty"><strong>这里暂时没有任务</strong><span>运行中的任务和需要你关注的结果会显示在这里。</span></div>}
         </div>
         <footer className="task-center-policy">
-          每个会话展示一条，未读优先，最多 {policy.limit} 个会话；摘要最多 {policy.replyPreviewCharacters} 个字符。已读提醒保留 {policy.readRetentionDays} 天，自动未读保留 {policy.unreadRetentionDays} 天；手动标记保留至已读。会话历史保留。
+          每个会话展示一条，未读优先，最多 {policy.limit} 个会话；摘要最多 {policy.replyPreviewCharacters} 个字符。已读提醒保留 {policy.readRetentionDays} 天，自动未读保留 {policy.unreadRetentionDays} 天；手动标记保留至已读。清除只移除任务记录，会话有新的运行或通知时重新出现。会话历史保留。
         </footer>
       </section>
     </div>
@@ -3294,6 +3437,8 @@ function ChatPanel({
   viewingHistoricalMessages,
   onBack,
   onNew,
+  onOpenNodes,
+  onWorkspaceChange,
   draftRequestId,
   isDraft,
   onConversationStarted,
@@ -3308,6 +3453,10 @@ function ChatPanel({
   viewingHistoricalMessages: boolean;
   onBack: () => void;
   onNew: () => void;
+  /** Opens the node drawer on phones. */
+  onOpenNodes: () => void;
+  /** Reports the workspace of the conversation on screen, or the one picked for a draft. */
+  onWorkspaceChange: (workspaceId: string | null) => void;
   draftRequestId: string;
   isDraft: boolean;
   onConversationStarted: (conversation: Conversation, run: Run, draftRequestId: string) => void;
@@ -3355,6 +3504,9 @@ function ChatPanel({
   const compaction = detail?.conversation.compaction ?? null;
   const compactionActive = Boolean(compaction && ["queued", "dispatching", "running", "recovering"].includes(compaction.status));
   const latestContextError = detail?.runs.findLast((run) => run.errorCode === "context_window_exceeded");
+  const contextUsage = detail?.conversation.tokenUsage ?? null;
+  const contextNearlyFull = Boolean(contextUsage?.modelContextWindow
+    && contextLevel(contextUsage.contextTokens, contextUsage.modelContextWindow).level === "critical");
   const compactRecommended = Boolean(latestContextError
     && (compaction?.status !== "completed"
       || (latestContextError.finishedAt ?? latestContextError.createdAt) > (compaction.finishedAt ?? compaction.requestedAt)));
@@ -3366,6 +3518,8 @@ function ChatPanel({
   const fastSupported = supportsFastMode(node, model);
   const fastModeStorageKey = `controller-center:fast-mode:${node?.id ?? "none"}:${detail?.conversation.id ?? "new"}`;
   const conversationId = detail?.conversation.id ?? null;
+  useBackLayer(fileHistoryOpen && conversationId !== null, () => setFileHistoryOpen(false), BackLayer.panel);
+  useBackLayer(showCompactConfirm, () => { if (compactSubmitting) return false; setShowCompactConfirm(false); }, BackLayer.dialog);
   const taskErrors = [
     ...(detail?.runs ?? []),
     ...(compaction?.status === "failed" ? [{
@@ -3494,6 +3648,11 @@ function ChatPanel({
   useEffect(() => {
     if (isDraft) storeValue(draftWorkspaceStorageKey, workspaceId || null);
   }, [draftWorkspaceStorageKey, isDraft, workspaceId]);
+
+  const shownWorkspaceId = (isDraft ? workspaceId : detail?.conversation.workspaceId ?? workspaceId) || null;
+  useEffect(() => {
+    onWorkspaceChange(shownWorkspaceId);
+  }, [onWorkspaceChange, shownWorkspaceId]);
 
   useEffect(() => {
     if (!isDraft) return;
@@ -3852,6 +4011,7 @@ function ChatPanel({
           <span className="empty-eyebrow">Controller Center</span>
           <h2>选择一个节点</h2>
           <p>选择一台在线节点，即可创建新会话或查看这台节点上的历史会话。</p>
+          <button type="button" className="primary-button mobile-select-node" onClick={onOpenNodes}>选择节点</button>
         </div>
       </main>
     );
@@ -3892,8 +4052,26 @@ function ChatPanel({
 
   return (
     <main className={`chat-pane ${isDraft ? "draft-state" : ""}`} aria-label={isDraft ? "新会话" : `对话：${conversation?.title ?? "正在加载"}`}>
-      <h1 className="chat-title visually-hidden"><strong>{detail?.conversation.title ?? "新会话"}</strong></h1>
+      <header className="chat-header">
+        <div className="chat-header-title">
+          <h1 className="chat-title" title={conversation?.title ?? "新会话"}><strong>{conversation?.title ?? "新会话"}</strong></h1>
+          {conversation && <StatusBadge status={conversation.latestRunStatus ?? conversation.status} />}
+        </div>
+        <div className="chat-header-meta">
+          <span className="chat-header-node"><RuntimeIcon runtime={node.runtime} />{node.name} · {runtimeLabel(node)}</span>
+          {workspace && <span className="chat-header-workspace" title={`工作空间：${workspace.name}\n${workspace.path}`}><span aria-hidden="true">⌂</span>{workspace.name}</span>}
+        </div>
+        <button
+          type="button"
+          className="chat-header-action"
+          disabled={node.status !== "online" || !node.capabilities?.includes("terminal_pty_v1")}
+          title={node.status !== "online" ? "节点离线" : !node.capabilities?.includes("terminal_pty_v1") ? "需升级 Agent 才能使用终端"
+            : workspace ? `在工作空间“${workspace.name}”中打开终端${node.capabilities?.includes("terminal_workspace_v1") ? "" : "（需升级 Agent，当前会在默认目录打开）"}` : "打开终端"}
+          onClick={() => openNodeTerminal(node.id, workspace?.id)}
+        ><ToolIcon name="terminal" /><span>终端</span></button>
+      </header>
       <header className="mobile-chat-topbar">
+        <button type="button" onClick={() => { setFileHistoryOpen(false); onOpenNodes(); }} aria-label="打开节点列表"><NodesIcon /><span>节点</span></button>
         <button type="button" onClick={() => { setFileHistoryOpen(false); onBack(); }} aria-label="打开历史会话"><HistoryIcon /><span>历史</span></button>
         <div><strong>{conversation?.title ?? "新会话"}</strong><small>{node.name} · <RuntimeIcon runtime={node.runtime} />{runtimeLabel(node)}</small></div>
         <button type="button" onClick={() => { setFileHistoryOpen(false); onNew(); }} aria-label="新建会话"><span className="mobile-chat-new-mark">＋</span><span>新建</span></button>
@@ -4019,7 +4197,7 @@ function ChatPanel({
       </div>
       <div className="run-dock">
         {activeRun && (
-          <section className="run-float" aria-live="polite" aria-label="当前任务状态">
+          <section className={`run-float ${attentionStatuses.has(activeRun.status) ? "run-float-attention" : ""}`} aria-live="polite" aria-label="当前任务状态">
             <div className="run-float-detail">
               <strong className={`stream-state stream-state-${activeRun.status}`}><i aria-hidden="true" />{activeStateText}</strong>
               <span>{activeModelText} · {activeEffortText}{activeRun.fastMode ? " · Fast" : ""}</span>
@@ -4043,7 +4221,7 @@ function ChatPanel({
           draft={isDraft}
           compaction={compaction}
           disabled={busy || Boolean(activeRun) || node.status !== "online" || conversation?.status !== "ready"}
-          recommended={compactRecommended}
+          recommended={compactRecommended || contextNearlyFull}
           onRequestCompact={requestCompaction}
         />
         {uploads.length > 0 && <div className="upload-list">{uploads.map((upload) => <div className={`upload-item upload-${upload.status}`} key={upload.localId}>
@@ -4226,6 +4404,24 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
   const [mobilePane, setMobilePane] = useState<MobilePane>(() => selectedConversationId
     ? "chat"
     : selectedNodeId ? "conversations" : "nodes");
+  // Phones: a chat opened from the message tab returns there on back.
+  const [chatOrigin, setChatOrigin] = useState<"nodes" | "tasks">("nodes");
+  useBackLayer(overlay !== null, () => setOverlay(null), BackLayer.overlay);
+  useBackLayer(primaryView === "workspace" && (mobilePane === "nodes" || mobilePane === "conversations"), () => setMobilePane("chat"), BackLayer.panel);
+  useBackLayer(primaryView === "tasks", () => setPrimaryView("workspace"), BackLayer.view);
+  useBackLayer(primaryView === "workspace" && mobilePane === "chat" && chatOrigin === "tasks", () => {
+    setChatOrigin("nodes");
+    setPrimaryView("tasks");
+  }, BackLayer.view);
+  // With nothing left to close, the first back only warns; a second one within
+  // two seconds leaves, because the guard is off until then.
+  const [exitArmed, setExitArmed] = useState(false);
+  useBackLayer(!exitArmed, () => setExitArmed(true), BackLayer.exitGuard);
+  useEffect(() => {
+    if (!exitArmed) return;
+    const timer = window.setTimeout(() => setExitArmed(false), 2000);
+    return () => window.clearTimeout(timer);
+  }, [exitArmed]);
   const [streamConnected, setStreamConnected] = useState(false);
   const [backgroundIssues, setBackgroundIssues] = useState<Partial<Record<BackgroundIssueSource, BackgroundIssue>>>({});
   const [dismissedBackgroundIssues, setDismissedBackgroundIssues] = useState<Partial<Record<BackgroundIssueSource, string>>>({});
@@ -4346,6 +4542,51 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
     .sort((left, right) => right.occurredAt - left.occurredAt)[0] ?? null, [backgroundIssues, dismissedBackgroundIssues]);
 
   const selectedNode = nodes.find((node) => node.id === selectedNodeId) ?? null;
+  // The chat reports its workspace; the node's terminal button opens there.
+  const [shownWorkspaceId, setShownWorkspaceId] = useState<string | null>(null);
+  const shownWorkspace = selectedNode?.workspaces.find((workspace) => workspace.id === shownWorkspaceId) ?? null;
+  const terminalWorkspace = useMemo(
+    () => shownWorkspace ? { id: shownWorkspace.id, name: shownWorkspace.name } : null,
+    [shownWorkspace?.id, shownWorkspace?.name],
+  );
+
+  // Status hints use only what this page already has; none asks the server.
+  // Quota results are the ones this browser saw in the quota dialog.
+  const [quotaSnapshots, setQuotaSnapshots] = useState<Record<string, { report: NonNullable<NodeQuota["report"]>; succeededAt: string }>>(() => {
+    try { return JSON.parse(storedValue(quotaSnapshotsStorageKey) ?? "{}") ?? {}; } catch { return {}; }
+  });
+  const recordQuota = useCallback((quota: NodeQuota) => {
+    const { report, succeededAt } = quota;
+    if (!report || !succeededAt) return;
+    setQuotaSnapshots((current) => current[quota.nodeId]?.succeededAt === succeededAt ? current : { ...current, [quota.nodeId]: { report, succeededAt } });
+  }, []);
+  useEffect(() => {
+    // Nodes that no longer exist are dropped when the list is known.
+    const kept = nodes.length > 0 ? Object.fromEntries(Object.entries(quotaSnapshots).filter(([id]) => nodes.some((node) => node.id === id))) : quotaSnapshots;
+    storeValue(quotaSnapshotsStorageKey, Object.keys(kept).length > 0 ? JSON.stringify(kept) : null);
+  }, [nodes, quotaSnapshots]);
+  const quotaAlerts: Record<string, QuotaAlert> = {};
+  for (const [nodeId, snapshot] of Object.entries(quotaSnapshots)) {
+    const alert = quotaAlert(snapshot);
+    if (alert) quotaAlerts[nodeId] = alert;
+  }
+  // Connection starts come with the node list, which refreshes on every connect.
+  const [connectionHistory, setConnectionHistory] = useState<ReadonlyMap<string, readonly number[]>>(() => new Map());
+  const nodesForHistory = useRef(nodes);
+  nodesForHistory.current = nodes;
+  useEffect(() => {
+    setConnectionHistory((current) => recordConnections(current, nodes));
+  }, [nodes]);
+  useEffect(() => {
+    // Lets old reconnects age out while the list stays unchanged.
+    const timer = window.setInterval(() => setConnectionHistory((current) => recordConnections(current, nodesForHistory.current)), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const reconnects: Record<string, number> = {};
+  for (const [nodeId, starts] of connectionHistory) {
+    const count = unstableReconnects(starts);
+    if (count) reconnects[nodeId] = count;
+  }
 
   const refreshNodes = useCallback(async () => {
     const requestRevision = ++nodesRequestRef.current;
@@ -4850,6 +5091,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
   }, [readConversation, refreshAll, refreshApprovals, refreshConversations, refreshDetail, refreshNodes, refreshSettings, refreshTasks]);
 
   function beginNewConversation() {
+    setChatOrigin("nodes");
     commitSelectedConversation(null);
     setDetail(null);
     commitDraftRequestId(newDraftRequestId());
@@ -4858,6 +5100,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
   }
 
   function selectNode(node: NodeRecord) {
+    setChatOrigin("nodes");
     const nodeChanged = selectedNodeIdRef.current !== node.id;
     if (!nodeChanged) {
       setPrimaryView("workspace");
@@ -4891,6 +5134,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
   }
 
   function selectConversation(conversation: Conversation) {
+    setChatOrigin("nodes");
     if (selectedNodeIdRef.current !== conversation.nodeId) {
       conversationSearchRef.current = "";
       conversationFilterRef.current = "all";
@@ -4956,6 +5200,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
     commitSelectedConversation(entry.conversationId);
     setDetail(null);
     setMobilePane("chat");
+    setChatOrigin("tasks");
     setPrimaryView("workspace");
     void refreshDetail();
   }
@@ -4983,6 +5228,11 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
           onOpenSwitcher={openQuickSwitcher}
           onOpenTasks={() => { setOverlay(null); setPrimaryView("tasks"); }}
           onOpenSettings={() => setOverlay("settings")}
+          terminalWorkspace={terminalWorkspace}
+          onCloseMobile={() => setMobilePane("chat")}
+          quotaAlerts={quotaAlerts}
+          reconnects={reconnects}
+          onQuota={recordQuota}
         />
         <ConversationPanel
           node={selectedNode}
@@ -4997,7 +5247,8 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
             if (conversation.id === selectedConversationIdRef.current) return;
             applyAttentionUpdate(await markConversationUnread(conversation.id));
           }}
-          onBack={() => setMobilePane("nodes")}
+          onBack={() => setMobilePane("chat")}
+          onSwitchNode={() => setMobilePane("nodes")}
           collapsed={historyCollapsed}
           onToggleCollapsed={() => setHistoryCollapsed((current) => !current)}
           query={conversationSearch}
@@ -5013,25 +5264,36 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
         <button
           type="button"
           className="mobile-history-backdrop"
-          aria-label="关闭历史会话"
+          aria-label={mobilePane === "nodes" ? "关闭节点列表" : "关闭历史会话"}
           onClick={() => setMobilePane("chat")}
         />
-        {primaryView === "tasks" ? (
-          <TaskCenterPage
-            entries={taskEntries}
-            nodes={nodes}
-            unreadCount={unreadTaskCount}
-            policy={taskPolicy}
-            onBack={() => setPrimaryView("workspace")}
-            onOpen={openTask}
-            onMarkAllRead={async () => { applyAttentionUpdate(await markAllNotificationsRead()); }}
-            onRetry={async (entry, allowWorkspaceConcurrency) => {
-              if (!entry.runId) return;
-              await retryRun(entry.runId, allowWorkspaceConcurrency);
-              refreshAll();
-            }}
-          />
-        ) : <ChatPanel
+        {/* Stays mounted while hidden so its filters and selection survive switching views. */}
+        <TaskCenterPage
+          hidden={primaryView !== "tasks"}
+          entries={taskEntries}
+          nodes={nodes}
+          unreadCount={unreadTaskCount}
+          policy={taskPolicy}
+          onBack={() => setPrimaryView("workspace")}
+          onOpen={openTask}
+          onMarkAllRead={async () => { applyAttentionUpdate(await markAllNotificationsRead()); }}
+          onRetry={async (entry, allowWorkspaceConcurrency) => {
+            if (!entry.runId) return;
+            await retryRun(entry.runId, allowWorkspaceConcurrency);
+            refreshAll();
+          }}
+          onClear={async (conversationIds) => {
+            const result = await clearTaskCenter(conversationIds);
+            // Only the counts apply: the read-all patch would also mark entries that were kept.
+            if (attentionVersionsRef.current.acceptCounts(result.revision)) {
+              setUnreadTaskCount(result.unreadCount);
+              setNodeUnreadCounts(result.nodeUnreadCounts);
+            }
+            await refreshTasks();
+            return result.cleared;
+          }}
+        />
+        {primaryView !== "tasks" && <ChatPanel
           key={selectedConversationId ? `${selectedConversationId}:${detail?.conversation.id === selectedConversationId ? "ready" : "loading"}` : `draft:${draftRequestId}`}
           detail={detail}
           node={selectedNode}
@@ -5042,6 +5304,8 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
           viewingHistoricalMessages={viewingHistoricalMessages}
           onBack={() => setMobilePane("conversations")}
           onNew={beginNewConversation}
+          onOpenNodes={() => setMobilePane("nodes")}
+          onWorkspaceChange={setShownWorkspaceId}
           draftRequestId={draftRequestId}
           isDraft={selectedConversationId === null}
           onConversationStarted={conversationStarted}
@@ -5050,11 +5314,16 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
       </div>
       <nav className="mobile-toolbar" aria-label="移动端主导航">
         <button
-          className={primaryView === "workspace" && mobilePane === "nodes" && overlay === null ? "active" : ""}
+          className={primaryView === "workspace" && overlay === null ? "active" : ""}
           type="button"
-          aria-label={`查看节点，${onlineNodeCount} 个在线，共 ${nodes.length} 个节点`}
-          aria-current={primaryView === "workspace" && mobilePane === "nodes" && overlay === null ? "page" : undefined}
-          onClick={() => { setOverlay(null); setPrimaryView("workspace"); setMobilePane("nodes"); }}
+          aria-label={`节点与会话，${onlineNodeCount} 个在线，共 ${nodes.length} 个节点`}
+          aria-current={primaryView === "workspace" && overlay === null ? "page" : undefined}
+          onClick={() => {
+            // The node tab holds the conversation; tapping it again toggles the node drawer.
+            setChatOrigin("nodes");
+            if (primaryView === "workspace" && overlay === null) setMobilePane((current) => current === "nodes" ? "chat" : "nodes");
+            else { setOverlay(null); setPrimaryView("workspace"); }
+          }}
         >
           <NodesIcon />
           <span className="mobile-nav-label">节点<small title={`${onlineNodeCount} 个在线，共 ${nodes.length} 个节点`}>{onlineNodeCount}/{nodes.length}</small></span>
@@ -5075,6 +5344,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
           <SettingsIcon /><span>设置</span>
         </button>
       </nav>
+      {exitArmed && <div className="back-exit-toast" role="status">再按一次返回将离开控制中心</div>}
       {overlay === "settings" && <SettingsPanel settings={settings} nodes={nodes} selectedNodeId={selectedNodeId} onClose={() => setOverlay(null)} onSaved={setSettings} onNodesChanged={refreshNodes} onLogout={onLogout} />}
       {overlay === "switcher" && <QuickSwitcher
         nodes={nodes}

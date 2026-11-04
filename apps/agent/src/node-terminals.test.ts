@@ -31,6 +31,26 @@ describe('real node PTY', () => {
     manager.handle({ action: 'terminal.open', id, cols: 80, rows: 24 }, 'test');
     expect(events).toHaveLength(0);
   });
+  it('starts in the requested workspace and reports an unusable one', async () => {
+    const events: NodeToolEvent[] = [];
+    const { mkdtempSync, realpathSync } = await import('node:fs');
+    const path = await import('node:path');
+    const workspace = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'cc-terminal-workspace-')));
+    const manager = new NodeTerminals((workspaceId) => {
+      if (!workspaceId) return os.tmpdir();
+      if (workspaceId !== 'project') throw new Error('该工作空间不在本节点的可用列表中');
+      return workspace;
+    }, (event) => { events.push(event); return true; }); terminals.push(manager);
+    expect(await manager.initialize()).toBe(true);
+    const opened = randomUUID(), missing = randomUUID();
+    manager.handle({ action: 'terminal.open', id: opened, cols: 80, rows: 24, workspaceId: 'project' }, 'test');
+    expect(events.find((e) => e.action === 'terminal.opened' && e.id === opened)).toMatchObject({ cwd: workspace });
+    manager.handle({ action: 'terminal.input', id: opened, data: 'pwd\r' }, 'test');
+    await expect.poll(() => events.filter((e) => e.action === 'terminal.output' && e.id === opened).map((e) => e.action === 'terminal.output' ? e.data : '').join('')).toContain(workspace);
+    manager.handle({ action: 'terminal.open', id: missing, cols: 80, rows: 24, workspaceId: 'gone' }, 'test');
+    expect(events.find((e) => e.action === 'terminal.error' && e.id === missing)).toMatchObject({ error: '该工作空间不在本节点的可用列表中' });
+    expect(events.some((e) => e.action === 'terminal.opened' && e.id === missing)).toBe(false);
+  });
 });
 
 it('reaps a foreground program that ignores hangup without affecting an unrelated process', async () => {

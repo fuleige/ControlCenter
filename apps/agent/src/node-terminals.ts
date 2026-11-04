@@ -16,8 +16,11 @@ export class NodeTerminals {
   private readonly closed = new Set<string>();
   private readonly timer: NodeJS.Timeout;
   private readonly killTimers = new Set<NodeJS.Timeout>();
-  constructor(private readonly cwd: string, private readonly emit: (event: NodeToolEvent, generation: string) => boolean,
+  private readonly cwd: (workspaceId?: string) => string;
+  /** `cwd` is the default directory, or resolves a workspace ID (none means the default) and throws when it is unusable. */
+  constructor(cwd: string | ((workspaceId?: string) => string), private readonly emit: (event: NodeToolEvent, generation: string) => boolean,
     private readonly limit = 8) {
+    this.cwd = typeof cwd === 'string' ? () => cwd : cwd;
     this.timer = setInterval(() => {
       for (const [id, session] of this.sessions) {
         if (session.expires <= Date.now()) this.close(id, '终端连接已失联');
@@ -38,7 +41,7 @@ export class NodeTerminals {
       }
       const native = await import('node-pty');
       await new Promise<void>((resolve, reject) => {
-        const probe = native.spawn('/bin/sh', ['-c', 'exit 0'], { cwd: this.cwd, cols: 80, rows: 24, name: 'xterm-256color' });
+        const probe = native.spawn('/bin/sh', ['-c', 'exit 0'], { cwd: this.cwd(), cols: 80, rows: 24, name: 'xterm-256color' });
         const timeout = setTimeout(() => { try { probe.kill('SIGKILL'); } catch { /* exited */ } reject(new Error('PTY 冒烟检查超时')); }, 3_000);
         probe.onExit(({ exitCode }) => { clearTimeout(timeout); exitCode === 0 ? resolve() : reject(new Error('PTY 启动失败')); });
       });
@@ -59,11 +62,12 @@ export class NodeTerminals {
         if (!this.native) throw new Error('PTY 不可用，请安装匹配系统的 Agent 安装包');
         if (this.sessions.size >= this.limit) throw new Error(`节点最多同时打开 ${this.limit} 个终端`);
         this.dimensions(command.cols, command.rows);
-        const pty = this.native.spawn(this.shell(), ['-i'], { cwd: this.cwd, env: { ...process.env, TERM: 'xterm-256color' },
+        const cwd = this.cwd(command.workspaceId);
+        const pty = this.native.spawn(this.shell(), ['-i'], { cwd, env: { ...process.env, TERM: 'xterm-256color' },
           name: 'xterm-256color', cols: command.cols, rows: command.rows });
         const session: Session = { pty, expires: Date.now() + NODE_TOOL_LEASE_MS, pending: 0, blockedAt: null, generation };
         this.sessions.set(id, session);
-        if (!this.emit({ action: 'terminal.opened', id, user: os.userInfo().username, cwd: this.cwd }, generation)) {
+        if (!this.emit({ action: 'terminal.opened', id, user: os.userInfo().username, cwd }, generation)) {
           this.close(id, '终端连接已结束'); return;
         }
         pty.onData((data) => {

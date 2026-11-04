@@ -1,5 +1,7 @@
 /** Ephemeral node tools never enter the Codex command/outbox replay queue. */
 export const TERMINAL_PTY_CAPABILITY = 'terminal_pty_v1';
+/** The Agent starts a terminal in the workspace named by `terminal.open`. */
+export const TERMINAL_WORKSPACE_CAPABILITY = 'terminal_workspace_v1';
 export const NODE_FILES_CAPABILITY = 'node_files_v1';
 export const NODE_FILES_DIRECT_CAPABILITY = 'node_files_direct_v1';
 export const DEFAULT_NODE_FILES_STUN_URLS = [
@@ -34,7 +36,7 @@ export interface NodeDownloadSource { path: string; name: string; size: number; 
 
 export type NodeToolCommand =
   | { action: 'reset' }
-  | { action: 'terminal.open'; id: string; cols: number; rows: number }
+  | { action: 'terminal.open'; id: string; cols: number; rows: number; workspaceId?: string }
   | { action: 'terminal.input'; id: string; data: string }
   | { action: 'terminal.resize'; id: string; cols: number; rows: number }
   | { action: 'terminal.ack'; id: string; bytes: number }

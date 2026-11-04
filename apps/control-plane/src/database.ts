@@ -331,6 +331,27 @@ function nullableText(row: Row, key: string): string | null {
  * A node's display name. An entry nobody renamed takes its machine's Codex entry
  * name, so a Claude entry started on that machine reads as the same machine.
  */
+/** Run states the task center always shows: work in progress or waiting for the user. */
+const taskCenterBusyStatusSql = "'queued', 'dispatching', 'running', 'waiting_approval', 'recovering'";
+
+/**
+ * One row per conversation the task center lists: a reminder, a busy latest run or a
+ * run newer than the read cutoff (the only parameter). Clearing hides a conversation
+ * until its next run, finished run or reminder. Columns: c, n, x (reminder), r (latest run).
+ */
+const taskCenterEntriesSql = `
+  FROM conversations c
+  JOIN nodes n ON n.id = c.node_id
+  LEFT JOIN notifications x ON x.conversation_id = c.id
+  LEFT JOIN runs r ON r.id = (
+    SELECT latest.id FROM runs latest WHERE latest.conversation_id = c.id
+    ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
+  )
+  WHERE (x.id IS NOT NULL OR r.status IN (${taskCenterBusyStatusSql})
+    OR COALESCE(r.finished_at, r.created_at) >= ?)
+    AND (c.task_center_cleared_at IS NULL OR r.status IN (${taskCenterBusyStatusSql})
+      OR MAX(COALESCE(x.attention_at, ''), COALESCE(r.created_at, ''), COALESCE(r.finished_at, '')) > c.task_center_cleared_at)`;
+
 function nodeNameSql(alias: string): string {
   return `COALESCE(NULLIF(${alias}.display_name, ''), `
     + `(SELECT NULLIF(m.display_name, '') FROM nodes m WHERE m.id = ${alias}.machine_id AND m.id <> ${alias}.id), ${alias}.name)`;
@@ -728,6 +749,7 @@ export class ControlDatabase {
     this.ensureColumn("conversations", "pinned_at", "TEXT");
     this.ensureColumn("conversations", "token_usage_json", "TEXT");
     this.ensureColumn("conversations", "compaction_json", "TEXT");
+    this.ensureColumn("conversations", "task_center_cleared_at", "TEXT");
     this.ensureColumn("notifications", "attention_at", "TEXT");
     this.ensureColumn("notifications", "manual_unread_at", "TEXT");
     this.migrateConversationNotifications();
@@ -2263,15 +2285,7 @@ export class ControlDatabase {
         (SELECT m.content FROM messages m WHERE m.conversation_id = c.id AND m.role = 'assistant'
           AND (r.id IS NULL OR m.run_id = r.id)
           ORDER BY m.updated_at DESC, m.id DESC LIMIT 1) AS latest_reply
-      FROM conversations c
-      JOIN nodes n ON n.id = c.node_id
-      LEFT JOIN notifications x ON x.conversation_id = c.id
-      LEFT JOIN runs r ON r.id = (
-        SELECT latest.id FROM runs latest WHERE latest.conversation_id = c.id
-        ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
-      )
-      WHERE x.id IS NOT NULL OR r.status IN ('queued', 'dispatching', 'running', 'waiting_approval', 'recovering')
-        OR COALESCE(r.finished_at, r.created_at) >= ?
+      ${taskCenterEntriesSql}
       ORDER BY unread DESC, attention_at DESC, c.id DESC
       LIMIT ?
     `).all(readCutoff, Math.max(1, Math.min(500, Math.trunc(limit)))) as Row[];
@@ -2285,6 +2299,35 @@ export class ControlDatabase {
       manualUnreadAt: nullableText(row, "manual_unread_at"),
       occurredAt: text(row, "occurred_at"), attentionAt: text(row, "attention_at"),
     }));
+  }
+
+  /**
+   * Hides task center entries without touching their conversations, and marks them
+   * read. Entries still running or waiting for the user stay. `null` clears every entry.
+   */
+  clearTaskCenter(
+    conversationIds: string[] | null,
+    now: string,
+    readCutoff = new Date(Date.now() - 30 * 86_400_000).toISOString(),
+  ): { cleared: string[]; read: number } {
+    return this.transaction(() => {
+      // Only entries the task center lists right now, so the count matches what disappears.
+      const rows = this.sqlite.prepare(`
+        SELECT c.id
+        ${taskCenterEntriesSql}
+          AND COALESCE(r.status, '') NOT IN (${taskCenterBusyStatusSql})
+          AND (? IS NULL OR c.id IN (SELECT value FROM json_each(?)))
+      `).all(readCutoff, conversationIds ? 1 : null, JSON.stringify(conversationIds ?? [])) as Row[];
+      const cleared = rows.map((row) => text(row, "id"));
+      const clear = this.sqlite.prepare("UPDATE conversations SET task_center_cleared_at = ? WHERE id = ?");
+      const markRead = this.sqlite.prepare("UPDATE notifications SET read_at = ?, manual_unread_at = NULL WHERE conversation_id = ? AND read_at IS NULL");
+      let read = 0;
+      for (const id of cleared) {
+        clear.run(now, id);
+        read += Number(markRead.run(now, id).changes);
+      }
+      return { cleared, read };
+    });
   }
 
   getGlobalSettings(): GlobalSettingsRecord {

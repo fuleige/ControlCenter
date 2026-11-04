@@ -1367,7 +1367,18 @@ test("长对话可以滚动并正确渲染代码、公式和移动布局", async
   await expect(page.locator(".composer .conversation-usage")).toContainText("窗口400k");
   await expect(page.locator(".composer .conversation-usage")).toContainText("占用31%");
   await expect(page.getByRole("button", { name: "压缩", exact: true })).toBeDisabled();
-  await expect(page.locator(".chat-header")).toHaveCount(0);
+  // Desktop names the open conversation above the timeline; phones use their own top bar.
+  const chatHeader = page.locator(".chat-header");
+  if (testInfo.project.name === "desktop") {
+    await expect(chatHeader.locator(".chat-title")).toHaveText(conversation.title);
+    await expect(chatHeader.locator(".chat-header-workspace")).toHaveText(/Controller Center/u);
+    await expect(chatHeader.getByRole("button", { name: "终端" })).toBeVisible();
+    const headerBox = await chatHeader.boundingBox();
+    expect(headerBox?.height).toBeLessThanOrEqual(56);
+  } else {
+    await expect(chatHeader.locator(".chat-header-action")).toBeHidden();
+    await expect(page.locator(".mobile-chat-topbar strong")).toHaveText(conversation.title);
+  }
   await expect(page.locator(".markdown-content").last()).toBeVisible();
   await expect.poll(() => page.locator(".virtual-timeline-row").count()).toBeLessThan(30);
   await expect(page.locator(".katex")).toHaveCount(4);
@@ -1450,9 +1461,24 @@ test("长对话可以滚动并正确渲染代码、公式和移动布局", async
     });
     expect(toolbarPosition.top).toBeGreaterThan(toolbarPosition.viewportHeight / 2);
     expect(toolbarPosition.bottom).toBeLessThanOrEqual(toolbarPosition.viewportHeight);
-    await mobileToolbar.getByRole("button", { name: "查看节点" }).click();
+    // The node tab holds the conversation; nodes slide in from the side over it.
+    const nodeTab = mobileToolbar.getByRole("button", { name: /^节点与会话/u });
+    await expect(nodeTab).toHaveAttribute("aria-current", "page");
+    await expect(page.locator(".nodes-pane")).toBeHidden();
+    await page.getByRole("button", { name: "打开节点列表" }).click();
+    await expect(page.locator(".nodes-pane")).toBeVisible();
+    await expect(page.locator(".chat-pane")).toBeVisible();
+    await expect(page.locator(".nodes-pane .node-tool-buttons")).toBeVisible();
+    const drawerWidth = await page.locator(".nodes-pane").evaluate((element) => element.getBoundingClientRect().width / window.innerWidth);
+    expect(drawerWidth).toBeLessThan(0.95);
+    await page.screenshot({ path: `/tmp/controller-center-node-drawer-${testInfo.project.name}.png`, fullPage: true });
+    await page.getByRole("button", { name: "收起节点列表" }).click();
+    await expect(page.locator(".nodes-pane")).toBeHidden();
+    // Tapping the active tab toggles the drawer too.
+    await nodeTab.click();
     await expect(page.locator(".nodes-pane")).toBeVisible();
     await page.locator(".node-card").filter({ hasText: node.name }).click();
+    await expect(page.locator(".nodes-pane")).toBeHidden();
     await expect(page.locator(".chat-title strong")).toHaveText(conversation.title);
     await expect(page.getByRole("button", { name: "打开历史会话" })).toBeVisible();
     const actionBounds = await page.locator(".send-button, .run-float .stop-button").evaluateAll((elements) => elements.map((element) => {
@@ -1559,6 +1585,11 @@ test("长对话可以滚动并正确渲染代码、公式和移动布局", async
   await globalNavigation.getByRole("button", { name: /消息中心|任务中心|全局任务中心/ }).click();
   await page.locator(".task-center-item").filter({ hasText: conversation.title }).click();
   await expect(page.locator(".chat-title strong")).toHaveText(conversation.title);
+  if (testInfo.project.name !== "desktop") {
+    // A task opens in the node tab, which keeps the conversation apart from the message tab.
+    await expect(page.locator(".mobile-toolbar").getByRole("button", { name: /^节点与会话/u })).toHaveAttribute("aria-current", "page");
+    await expect(page.getByRole("main", { name: "全局任务中心" })).toBeHidden();
+  }
   await expect.poll(() => presenceReports.some((report) => report.conversationId === conversation.id && report.visible === true)).toBe(true);
 
   if (testInfo.project.name === "desktop") {
@@ -2719,37 +2750,59 @@ test("节点额度弹窗只在点击时查询并按服务端冷却禁用刷新",
       rateLimitsByLimitId: null,
     },
   };
+  const storedAt = new Date(Date.now() - 20 * 60_000).toISOString();
   const succeededAt = new Date(Date.now() - 3 * 60_000).toISOString();
+  const storedReport = { ...report, rateLimits: { ...report.rateLimits, rateLimits: { ...report.rateLimits.rateLimits, secondary: { ...report.rateLimits.rateLimits.secondary, usedPercent: 61 } } } };
+  const quota = (overrides: Record<string, unknown>) => ({ quota: {
+    nodeId: node.id, runtime: "codex", online: true, supported: true, report, succeededAt,
+    attemptedAt: succeededAt, error: null, refreshWaitMs: 0, resetSupported: false, resetting: false,
+    reading: false, openWillRead: false, lastReset: null, ...overrides,
+  } });
+  let releaseRead: () => void = () => {};
+  const readHeld = new Promise<void>((resolve) => { releaseRead = resolve; });
   await page.route(`**/api/nodes/${node.id}/quota`, async (route) => {
+    if (route.request().method() === "GET") {
+      requests.push({});
+      const peeks = requests.filter((request) => request.refresh === undefined).length;
+      // The first open finds a stale result; the second finds a recent failure.
+      await route.fulfill({ json: peeks === 1
+        ? quota({ report: storedReport, succeededAt: storedAt, attemptedAt: storedAt, openWillRead: true })
+        : quota({ attemptedAt: new Date().toISOString(), error: "Codex 额度查询超时，请稍后重试", refreshWaitMs: 0, report: { ...report, rateLimits: { ...report.rateLimits, rateLimits: { ...report.rateLimits.rateLimits, secondary: { ...report.rateLimits.rateLimits.secondary, usedPercent: 40 } } } } }) });
+      return;
+    }
     const body = route.request().postDataJSON() as { refresh?: boolean };
     requests.push(body);
-    const failed = requests.length > 1;
-    await route.fulfill({ json: { quota: {
-      nodeId: node.id, runtime: "codex", online: true, supported: true, report, succeededAt,
-      attemptedAt: failed ? new Date().toISOString() : succeededAt,
-      error: failed ? "Codex 额度查询超时，请稍后重试" : null,
-      refreshWaitMs: failed ? 0 : 42_000,
-    } } });
+    if (!body.refresh) await readHeld;
+    await route.fulfill({ json: quota({ refreshWaitMs: 42_000 }) });
   });
   await page.goto("/");
   expect(requests).toHaveLength(0);
-  // Narrow layouts open on the selected node's history; go back to the node list.
-  const backToNodes = page.getByRole("button", { name: "返回节点" });
-  if (await backToNodes.isVisible()) await backToNodes.click();
+  // Narrow layouts open on the selected node's history; switch to the node drawer.
+  const switchNode = page.getByRole("button", { name: "切换节点" });
+  if (await switchNode.isVisible()) await switchNode.click();
   await page.locator(".node-row").first().hover();
   await page.locator(".node-entry").first().screenshot({ path: `test-results/node-quota-row-${testInfo.project.name}.png` });
   await page.getByRole("button", { name: `查看 ${node.name} 的额度` }).click();
   const dialog = page.getByRole("dialog", { name: /额度/ });
   await expect(dialog).toBeVisible();
+  // The stored result shows at once while the stale one is reread.
+  await expect(dialog).toContainText("已用 61%");
+  await expect(dialog.locator(".node-quota-refreshing")).toHaveText("刷新中");
+  await expect(dialog).toContainText("正在刷新额度，下方为上次查询的结果");
+  const refresh = dialog.getByRole("button", { name: /刷新/ });
+  await expect(refresh).toBeDisabled();
+  await expect(refresh).toHaveText("刷新中…");
+  await page.screenshot({ path: `test-results/node-quota-refreshing-${testInfo.project.name}.png` });
+  releaseRead();
+  await expect(dialog.locator(".node-quota-refreshing")).toHaveCount(0);
   await expect(dialog).toContainText("dev@example.com · prolite");
   await expect(dialog.locator(".node-quota-meter-head strong")).toHaveText(["5 小时", "每周"]);
   await expect(dialog).toContainText("已用 92%");
   await expect(dialog).toContainText("Credits 余额：0");
   await expect(dialog).toContainText("最后有效数据");
-  const refresh = dialog.getByRole("button", { name: /刷新/ });
   await expect(refresh).toBeDisabled();
   await expect(refresh).toHaveText(/刷新（4\ds）/);
-  expect(requests).toEqual([{ refresh: false }]);
+  expect(requests).toEqual([{}, { refresh: false }]);
   await page.screenshot({ path: `test-results/node-quota-${testInfo.project.name}.png` });
 
   await page.keyboard.press("Escape");
@@ -2757,9 +2810,10 @@ test("节点额度弹窗只在点击时查询并按服务端冷却禁用刷新",
   await page.getByRole("button", { name: `查看 ${node.name} 的额度` }).click();
   await expect(dialog.locator(".node-quota-alert")).toContainText("Codex 额度查询超时");
   await expect(dialog).toContainText("已用 40%");
+  await expect(dialog.locator(".node-quota-refreshing")).toHaveCount(0);
   await expect(refresh).toBeEnabled();
   await refresh.click();
-  await expect.poll(() => requests).toEqual([{ refresh: false }, { refresh: false }, { refresh: true }]);
+  await expect.poll(() => requests).toEqual([{}, { refresh: false }, {}, { refresh: true }]);
 });
 
 test("Codex 重置券需选择并确认，默认焦点为不使用", async ({ page }, testInfo) => {
@@ -2798,8 +2852,8 @@ test("Codex 重置券需选择并确认，默认焦点为不使用", async ({ pa
   });
 
   await page.goto("/");
-  const backToNodes = page.getByRole("button", { name: "返回节点" });
-  if (await backToNodes.isVisible()) await backToNodes.click();
+  const switchNode = page.getByRole("button", { name: "切换节点" });
+  if (await switchNode.isVisible()) await switchNode.click();
   await page.getByRole("button", { name: `查看 ${node.name} 的额度` }).click();
   const dialog = page.getByRole("dialog", { name: /额度/ });
   const section = dialog.getByRole("region", { name: /额度重置券/ });
@@ -2867,4 +2921,368 @@ test("重置结果未知时按券是否仍在列表给出提示", async ({ page 
   answer = quota([], new Date(Date.parse(requestedAt) - 60_000).toISOString());
   await open.click();
   await expect(section.locator(".node-quota-alert")).toContainText("对同一张券再次使用会沿用原请求");
+});
+
+test("任务中心可多选或全部清除记录，进行中的任务不可选且不删除会话", async ({ page }, testInfo) => {
+  await mockControlCenter(page, { unopenedNode: true, idleConversation: true });
+  const entry = (id: string, title: string, status: string, unread: boolean) => ({
+    id: `conversation:${id}`, notificationId: null, nodeId: node.id, nodeName: node.name, conversationId: id,
+    conversationTitle: title, runId: `${id}-run`, status, progressLabel: null, replyPreview: `${title}的摘要`,
+    unread, manualUnread: false, manualUnreadAt: null, attentionAt: now, occurredAt: now,
+  });
+  const entries = [entry("done", "已完成的任务", "completed", true), entry("broken", "失败的任务", "failed", false), entry("busy", "运行中的任务", "running", false)];
+  const cleared = new Set<string>();
+  const clearRequests: unknown[] = [];
+  const deletedConversations: string[] = [];
+  let revision = 20;
+  const listed = () => entries.filter((candidate) => !cleared.has(candidate.conversationId));
+  const unreadCount = () => listed().filter((candidate) => candidate.unread).length;
+  await page.route("**/api/task-center", async (route) => {
+    await route.fulfill({ json: { data: listed(), unreadCount: unreadCount(), nodeUnreadCounts: unreadCount() ? { [node.id]: unreadCount() } : {}, revision } });
+  });
+  await page.route("**/api/task-center/clear", async (route) => {
+    const body = route.request().postDataJSON() as { all?: boolean; conversationIds?: string[] };
+    clearRequests.push(body);
+    const targets = (body.all ? entries.map((candidate) => candidate.conversationId) : body.conversationIds ?? [])
+      .filter((id) => entries.find((candidate) => candidate.conversationId === id)?.status !== "running" && !cleared.has(id));
+    for (const id of targets) cleared.add(id);
+    revision += 1;
+    await route.fulfill({ json: { cleared: targets.length, changed: targets.length > 0, conversationId: null, unread: false, unreadAt: null,
+      manualUnreadAt: null, unreadCount: unreadCount(), nodeUnreadCounts: unreadCount() ? { [node.id]: unreadCount() } : {}, revision } });
+  });
+  await page.route("**/api/conversations/*", async (route) => {
+    if (route.request().method() === "DELETE") deletedConversations.push(route.request().url());
+    await route.fallback();
+  });
+  const confirms: string[] = [];
+  page.on("dialog", (dialog) => { confirms.push(dialog.message()); void dialog.accept(); });
+
+  await page.goto("/");
+  const navigation = testInfo.project.name === "desktop" ? page.locator(".node-footer") : page.locator(".mobile-toolbar");
+  await navigation.getByRole("button", { name: /消息中心|任务中心/ }).click();
+  const tasks = page.getByRole("main", { name: "全局任务中心" });
+  await expect(tasks.locator(".task-center-item")).toHaveCount(3);
+  await expect(tasks.getByRole("checkbox")).toHaveCount(0);
+
+  await tasks.getByRole("button", { name: "选择", exact: true }).click();
+  await expect(tasks.getByRole("checkbox", { name: "选择 运行中的任务" })).toBeDisabled();
+  const busyEntry = tasks.locator(".task-center-item").filter({ hasText: "运行中的任务" }).locator(".task-center-open");
+  await expect(busyEntry).toHaveAttribute("aria-disabled", "true");
+  await busyEntry.click({ force: true });
+  await expect(tasks.locator(".task-center-selected-count")).toHaveText("已选 0 项");
+  await tasks.locator(".task-center-item").filter({ hasText: "已完成的任务" }).locator(".task-center-open").click();
+  await expect(tasks.getByRole("checkbox", { name: "选择 已完成的任务" })).toBeChecked();
+  await expect(tasks.locator(".task-center-selected-count")).toHaveText("已选 1 项");
+  await page.screenshot({ path: `test-results/task-center-selecting-${testInfo.project.name}.png`, fullPage: true });
+  await tasks.getByRole("button", { name: "删除所选" }).click();
+  await expect(tasks.locator(".task-center-item")).toHaveCount(2);
+  expect(clearRequests).toEqual([{ conversationIds: ["done"] }]);
+  expect(confirms[0]).toContain("选中的 1 条任务记录");
+  expect(confirms[0]).toContain("不会删除会话");
+  await expect(tasks.locator(".task-center-notice")).toHaveText("已清除 1 条任务记录");
+  await expect(tasks.getByRole("checkbox")).toHaveCount(0);
+  await expect(tasks.locator(".task-center-header-meta")).toHaveText("全部已读");
+
+  await tasks.getByRole("button", { name: "全部清除" }).click();
+  await expect(tasks.locator(".task-center-item")).toHaveCount(1);
+  await expect(tasks.locator(".task-center-item")).toContainText("运行中的任务");
+  expect(clearRequests).toEqual([{ conversationIds: ["done"] }, { all: true }]);
+  expect(confirms[1]).toContain("进行中和等待操作的任务会保留");
+  await page.screenshot({ path: `test-results/task-center-cleared-${testInfo.project.name}.png`, fullPage: true });
+  // Only one entry is left, and it is still running, so nothing more can be cleared.
+  await expect(tasks.getByRole("button", { name: "全部清除" })).toBeDisabled();
+  expect(deletedConversations).toEqual([]);
+
+  // The panel keeps its state while the conversation view is shown.
+  await tasks.getByRole("textbox", { name: "搜索全局任务" }).fill("运行中");
+  if (testInfo.project.name === "desktop") await page.locator(".node-card").filter({ hasText: node.name }).click();
+  else await page.locator(".mobile-toolbar").getByRole("button", { name: /^节点与会话/u }).click();
+  await expect(tasks).toBeHidden();
+  await navigation.getByRole("button", { name: /消息中心|任务中心/ }).click();
+  await expect(tasks.getByRole("textbox", { name: "搜索全局任务" })).toHaveValue("运行中");
+});
+
+test("终端按当前会话或新会话所选的工作空间打开", async ({ page }) => {
+  test.skip(test.info().project.name !== "desktop", "标题栏终端按钮只在桌面显示");
+  await mockControlCenter(page);
+  const project = { ...node.workspaces[0], id: "qa-project", name: "项目 A", path: "/workspace/project-a", isDefault: false };
+  await page.route("**/api/nodes", async (route) => {
+    await route.fulfill({ json: { data: [{ ...node, workspaces: [...node.workspaces, project], capabilities: ["terminal_pty_v1", "terminal_workspace_v1"] }] } });
+  });
+  await page.route(`**/api/node-tools/nodes/${node.id}/info`, async (route) => {
+    await route.fulfill({ json: { online: true, terminal: true, files: true, terminalWorkspace: true } });
+  });
+  await page.addInitScript(() => {
+    const opened: string[] = [];
+    (window as Window & { openedUrls?: string[] }).openedUrls = opened;
+    window.open = (url?: string | URL) => { opened.push(String(url)); return null; };
+  });
+  const openedUrls = () => page.evaluate(() => (window as Window & { openedUrls?: string[] }).openedUrls ?? []);
+  await page.goto("/");
+  const header = page.locator(".chat-header");
+  await expect(header.locator(".chat-title")).toHaveText(conversation.title);
+  await expect(header.locator(".chat-header-node")).toContainText(node.name);
+  await header.getByRole("button", { name: "终端" }).click();
+  expect(await openedUrls()).toEqual([`/nodes/${node.id}/terminal?workspace=qa-workspace`]);
+  const nodeTools = page.locator(".node-tool-buttons");
+  await expect(nodeTools).toContainText("终端将在“Controller Center”中打开");
+  await nodeTools.getByRole("button", { name: "新开终端" }).click();
+  expect((await openedUrls())[1]).toBe(`/nodes/${node.id}/terminal?workspace=qa-workspace`);
+  await page.screenshot({ path: "test-results/chat-header-desktop.png" });
+
+  // A draft follows the workspace picked in the composer.
+  await page.locator(".conversations-pane").getByRole("button", { name: "新建会话" }).click();
+  await expect(header.locator(".chat-title")).toHaveText("新会话");
+  await page.getByRole("combobox", { name: "选择工作空间" }).selectOption("qa-project");
+  await expect(header.locator(".chat-header-workspace")).toHaveText(/项目 A/u);
+  await expect(nodeTools).toContainText("终端将在“项目 A”中打开");
+  await header.getByRole("button", { name: "终端" }).click();
+  expect((await openedUrls())[2]).toBe(`/nodes/${node.id}/terminal?workspace=qa-project`);
+});
+
+test("手机返回手势逐层关闭侧栏、弹窗和浮层，全部关闭后才离开页面", async ({ page }, testInfo) => {
+  const desktop = testInfo.project.name === "desktop";
+  await mockControlCenter(page);
+  await page.route("**/api/nodes", async (route) => {
+    await route.fulfill({ json: { data: [{ ...node, capabilities: ["quota_read_v1"] }] } });
+  });
+  await page.route(`**/api/nodes/${node.id}/quota`, async (route) => {
+    await route.fulfill({ json: { quota: {
+      nodeId: node.id, runtime: "codex", online: true, supported: true, report: null, succeededAt: null, attemptedAt: null,
+      error: null, refreshWaitMs: 0, resetSupported: false, resetting: false, reading: false, openWillRead: false, lastReset: null,
+    } } });
+  });
+  await page.goto("/");
+  const app = page.locator(".layout");
+  await expect(page.locator(".chat-title strong")).toHaveText(conversation.title);
+  const marked = () => page.evaluate(() => Boolean((history.state as Record<string, unknown> | null)?.controllerCenterBackLayer));
+
+  if (desktop) {
+    // Wide layouts keep the browser's own back behaviour.
+    const length = await page.evaluate(() => history.length);
+    await page.locator(".node-footer").getByRole("button", { name: "设置" }).click();
+    await expect(page.getByRole("dialog", { name: "设置" })).toBeVisible();
+    await page.waitForTimeout(100);
+    expect(await page.evaluate(() => history.length)).toBe(length);
+    expect(await marked()).toBe(false);
+    return;
+  }
+
+  const back = async () => {
+    await page.goBack();
+    await expect(app).toBeVisible();
+  };
+  const historyPane = page.locator(".conversations-pane");
+  const nodesPane = page.locator(".nodes-pane");
+  const toolbar = page.locator(".mobile-toolbar");
+  await expect(historyPane).toBeHidden();
+  // The exit guard keeps one entry even with nothing open.
+  await expect.poll(marked).toBe(true);
+
+  // History drawer.
+  await page.getByRole("button", { name: "打开历史会话" }).click();
+  await expect(historyPane).toBeVisible();
+  await back();
+  await expect(historyPane).toBeHidden();
+  await expect(page.locator(".mobile-chat-topbar")).toBeVisible();
+
+  // Node drawer, then the quota dialog opened from it: one layer per back.
+  await page.getByRole("button", { name: "打开节点列表" }).click();
+  await expect(nodesPane).toBeVisible();
+  await page.getByRole("button", { name: `查看 ${node.name} 的额度` }).click();
+  const quota = page.getByRole("dialog", { name: /额度/ });
+  await expect(quota).toBeVisible();
+  await back();
+  await expect(quota).toHaveCount(0);
+  await expect(nodesPane).toBeVisible();
+  await back();
+  await expect(nodesPane).toBeHidden();
+
+  // Conversation menu inside the history drawer.
+  await page.getByRole("button", { name: "打开历史会话" }).click();
+  await historyPane.getByRole("button", { name: `会话操作 ${conversation.title}`, exact: true }).click();
+  const menu = page.getByRole("menu", { name: `${conversation.title} 的操作` });
+  await expect(menu).toBeVisible();
+  await back();
+  await expect(menu).toHaveCount(0);
+  await expect(historyPane).toBeVisible();
+  await back();
+  await expect(historyPane).toBeHidden();
+
+  // Files side panel of the conversation.
+  await page.getByRole("button", { name: /^打开本会话文件/u }).click();
+  await expect(page.locator(".conversation-files-panel")).toBeVisible();
+  await back();
+  await expect(page.locator(".conversation-files-panel")).toHaveCount(0);
+
+  // Full-screen overlays.
+  await toolbar.getByRole("button", { name: "设置" }).click();
+  await expect(page.getByRole("dialog", { name: "设置" })).toBeVisible();
+  await back();
+  await expect(page.getByRole("dialog", { name: "设置" })).toHaveCount(0);
+  await toolbar.getByRole("button", { name: "快速切换" }).click();
+  await expect(page.getByRole("dialog", { name: "快速切换" })).toBeVisible();
+  await back();
+  await expect(page.getByRole("dialog", { name: "快速切换" })).toHaveCount(0);
+
+  // A task opened from the message tab goes back there, then to the node tab.
+  const tasks = page.getByRole("main", { name: "全局任务中心" });
+  await toolbar.getByRole("button", { name: "消息中心" }).click();
+  await expect(tasks).toBeVisible();
+  // Back leaves the selection mode before anything else.
+  await tasks.getByRole("button", { name: "选择", exact: true }).click();
+  await expect(tasks.getByRole("checkbox").first()).toBeVisible();
+  await back();
+  await expect(tasks.getByRole("checkbox")).toHaveCount(0);
+  await expect(tasks).toBeVisible();
+  await tasks.locator(".task-center-item").filter({ hasText: conversation.title }).locator(".task-center-open").click();
+  await expect(tasks).toBeHidden();
+  await expect(page.locator(".mobile-chat-topbar")).toBeVisible();
+  await back();
+  await expect(tasks).toBeVisible();
+  await back();
+  await expect(tasks).toBeHidden();
+  await expect(toolbar.getByRole("button", { name: /^节点与会话/u })).toHaveAttribute("aria-current", "page");
+  await expect(page.locator(".mobile-chat-topbar")).toBeVisible();
+
+  // Nothing is open any more: the first back only warns, a second one leaves.
+  await back();
+  await expect(page.locator(".back-exit-toast")).toHaveText("再按一次返回将离开控制中心");
+  await page.screenshot({ path: `test-results/back-exit-toast-${testInfo.project.name}.png` });
+  await page.goBack();
+  await expect.poll(() => page.url()).not.toContain("127.0.0.1");
+});
+
+test("手机上离开提示过期后，返回仍然只提示不离开", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name === "desktop", "只在手机布局生效");
+  await mockControlCenter(page);
+  await page.goto("/");
+  await expect(page.locator(".chat-title strong")).toHaveText(conversation.title);
+  const toast = page.locator(".back-exit-toast");
+  await page.goBack();
+  await expect(toast).toBeVisible();
+  await expect(toast).toBeHidden({ timeout: 4000 });
+  // The guard is back after the warning expires.
+  await expect.poll(() => page.evaluate(() => Boolean((history.state as Record<string, unknown> | null)?.controllerCenterBackLayer))).toBe(true);
+  await page.goBack();
+  await expect(toast).toBeVisible();
+  await expect(page.locator(".layout")).toBeVisible();
+});
+
+test("手机上用界面按钮关闭侧栏后不会残留返回记录", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name === "desktop", "只在手机布局生效");
+  await mockControlCenter(page);
+  await page.goto("/");
+  await expect(page.locator(".chat-title strong")).toHaveText(conversation.title);
+  const marked = () => page.evaluate(() => Boolean((history.state as Record<string, unknown> | null)?.controllerCenterBackLayer));
+  const length = await page.evaluate(() => history.length);
+  for (let round = 0; round < 3; round += 1) {
+    await page.getByRole("button", { name: "打开历史会话" }).click();
+    await expect(page.locator(".conversations-pane")).toBeVisible();
+    // Tap the strip of backdrop the drawer leaves uncovered, as a person would.
+    const viewport = page.viewportSize()!;
+    await page.getByRole("button", { name: "关闭历史会话" }).click({ position: { x: viewport.width - 12, y: Math.round(viewport.height / 2) } });
+    await expect(page.locator(".conversations-pane")).toBeHidden();
+    await expect.poll(marked).toBe(true);
+  }
+  // The entry was there before the drawer opened, so nothing piled up.
+  expect(await page.evaluate(() => history.length)).toBe(length);
+  await page.goBack();
+  await expect(page.locator(".back-exit-toast")).toBeVisible();
+  await page.goBack();
+  await expect.poll(() => page.url()).not.toContain("127.0.0.1");
+});
+
+test("状态提示：上下文将满、等待审批、可升级、额度预警和连接不稳定", async ({ page }, testInfo) => {
+  // Shared fixtures are restored afterwards; tests in one worker run one at a time.
+  const savedUsage = conversation.tokenUsage;
+  const savedRunStatus = run.status;
+  const savedLatest = conversation.latestRunStatus;
+  try {
+    // 330K of a 400K window is 83%, past the 80% mark.
+    conversation.tokenUsage = { ...savedUsage, contextTokens: 330_000 };
+    run.status = "waiting_approval";
+    conversation.latestRunStatus = "waiting_approval";
+    const emitUpdate = await mockUiStream(page);
+    await mockControlCenter(page);
+    let connectedAt = new Date(Date.now() - 8 * 60_000).toISOString();
+    await page.route("**/api/nodes", async (route) => {
+      await route.fulfill({ json: { data: [{ ...node, agentVersion: "0.3.26", capabilities: ["quota_read_v1"], connectedAt }] } });
+    });
+    const usedPercent = 92;
+    await page.route(`**/api/nodes/${node.id}/quota`, async (route) => {
+      await route.fulfill({ json: { quota: {
+        nodeId: node.id, runtime: "codex", online: true, supported: true,
+        report: { runtime: "codex", account: { type: "chatgpt", planType: "pro" }, rateLimits: { rateLimits: {
+          limitId: "codex",
+          primary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 3 * 86400 },
+          secondary: { usedPercent, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 2 * 3600 },
+        } } },
+        succeededAt: new Date().toISOString(), attemptedAt: new Date().toISOString(), error: null, refreshWaitMs: 60_000,
+        resetSupported: false, resetting: false, reading: false, openWillRead: false, lastReset: null,
+      } } });
+    });
+    await page.goto("/");
+    await expect(page.locator(".chat-title strong")).toHaveText(conversation.title);
+
+    // Context: graded against the auto-compaction estimate, with the compact button recommended.
+    const usage = page.locator(".composer .context-usage");
+    await expect(usage).toHaveClass(/context-critical/u);
+    await expect(usage.locator("em")).toHaveText("将满");
+    // A plain bar: filled to the share of the window, with no extra marks on it.
+    await expect(usage.locator(".context-meter b")).toHaveAttribute("style", /width: 83%/u);
+    await expect(usage.locator(".context-meter > *")).toHaveCount(1);
+    await expect(usage).toHaveAttribute("title", /330,000 \/ 400,000 Token\n占用 60% 起提示偏高，80% 起提示将满并建议压缩/u);
+    await expect(page.getByRole("button", { name: "压缩", exact: true })).toHaveClass(/recommended/u);
+
+    // Waiting for approval stands out in amber.
+    await expect(page.locator(".run-float")).toHaveClass(/run-float-attention/u);
+    if (testInfo.project.name === "desktop") {
+      await expect(page.locator(".conversation-card").first()).toHaveClass(/needs-attention/u);
+      await expect(page.locator(".conversation-card .status-attention")).toHaveCount(1);
+    }
+    await page.screenshot({ path: `test-results/status-hints-chat-${testInfo.project.name}.png` });
+
+    if (testInfo.project.name !== "desktop") {
+      await page.getByRole("button", { name: "打开节点列表" }).click();
+    }
+    // An older Agent than the one this Web build packages.
+    const upgrade = page.getByRole("img", { name: "可升级" });
+    await expect(upgrade).toBeVisible();
+    await expect(upgrade).toHaveAttribute("title", /可升级：Agent v0\.3\.26 → v0\.3\.\d+/u);
+    // The badges never squeeze the node name away.
+    expect((await page.locator(".node-card .node-title strong").first().boundingBox())!.width).toBeGreaterThan(30);
+
+    // Quota: nothing until this browser has seen a result, then the gauge stays red after a reload.
+    const gauge = page.getByRole("button", { name: `查看 ${node.name} 的额度` });
+    await expect(gauge).not.toHaveClass(/quota-critical/u);
+    await gauge.click();
+    await expect(page.getByRole("dialog", { name: /额度/ })).toContainText("已用 92%");
+    await page.keyboard.press("Escape");
+    await expect(gauge).toHaveClass(/quota-critical/u);
+    await expect(gauge).toHaveAttribute("title", /额度即将用尽：5 小时已用 92%/u);
+
+    // Three connection starts within ten minutes mark the node unstable.
+    const presence = page.locator(".node-card .presence");
+    await expect(presence).not.toHaveClass(/unstable/u);
+    for (const minutesAgo of [4, 1]) {
+      connectedAt = new Date(Date.now() - minutesAgo * 60_000).toISOString();
+      await emitUpdate("node.updated", node.id);
+      await expect.poll(async () => (await page.locator(".node-card").first().getAttribute("class")) !== null).toBe(true);
+      await page.waitForTimeout(400);
+    }
+    await expect(presence).toHaveClass(/unstable/u);
+    await expect(presence).toHaveAttribute("title", "连接不稳定：10 分钟内重连 2 次");
+    await expect(page.locator(".node-unstable-badge")).toHaveText("不稳定");
+    await page.screenshot({ path: `test-results/status-hints-nodes-${testInfo.project.name}.png` });
+
+    // The quota hint survives a reload without asking the server again.
+    await page.reload();
+    if (testInfo.project.name !== "desktop") await page.getByRole("button", { name: "打开节点列表" }).click();
+    await expect(page.getByRole("button", { name: `查看 ${node.name} 的额度` })).toHaveClass(/quota-critical/u);
+  } finally {
+    conversation.tokenUsage = savedUsage;
+    run.status = savedRunStatus;
+    conversation.latestRunStatus = savedLatest;
+  }
 });

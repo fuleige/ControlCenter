@@ -227,6 +227,11 @@ export async function deleteNode(nodeId: string, confirmName: string): Promise<v
   });
 }
 
+/** The stored quota, answered without contacting the node. */
+export async function peekNodeQuota(nodeId: string): Promise<NodeQuota> {
+  return (await api<{ quota: NodeQuota }>(`/api/nodes/${encodeURIComponent(nodeId)}/quota`)).quota;
+}
+
 /** Opening reads the node only when the stored result is stale; refresh is cooled down by the server. */
 export async function readNodeQuota(nodeId: string, refresh: boolean): Promise<NodeQuota> {
   return (await api<{ quota: NodeQuota }>(`/api/nodes/${encodeURIComponent(nodeId)}/quota`, {
@@ -570,6 +575,14 @@ export async function markConversationUnread(conversationId: string): Promise<Co
 
 export async function markAllNotificationsRead(): Promise<ConversationAttentionUpdate | null> {
   return (await api<ConversationAttentionUpdate | undefined>("/api/notifications/read-all", { method: "POST" })) ?? null;
+}
+
+/** Hides task center entries until their next activity; the conversations stay. Omit IDs to clear all. */
+export async function clearTaskCenter(conversationIds?: string[]): Promise<ConversationAttentionUpdate & { cleared: number }> {
+  return await api<ConversationAttentionUpdate & { cleared: number }>("/api/task-center/clear", {
+    method: "POST",
+    body: JSON.stringify(conversationIds ? { conversationIds } : { all: true }),
+  });
 }
 
 export async function dismissTaskError(errorId: string, compactionConversationId?: string): Promise<void> {

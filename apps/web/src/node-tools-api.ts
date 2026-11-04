@@ -1,6 +1,6 @@
 import type { NodeDirectory, NodeFileTaskView, NodeUploadTarget, NodeFileSignal, NodeFileTransport } from '@controller-center/protocol';
 import { API_URL, ApiError, api } from './api';
-export interface ToolInfo { online: boolean; terminal: boolean; files: boolean }
+export interface ToolInfo { online: boolean; terminal: boolean; files: boolean; /** The Agent opens terminals in a chosen workspace. */ terminalWorkspace?: boolean }
 export const toolInfo = (nodeId: string) => api<ToolInfo>(`/api/node-tools/nodes/${encodeURIComponent(nodeId)}/info`, { signal: AbortSignal.timeout(30_000) });
 export function socketUrl(endpoint: string): string {
   const url = new URL(`${API_URL}${endpoint}`, window.location.href); url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'; return url.toString();

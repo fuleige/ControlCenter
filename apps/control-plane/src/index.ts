@@ -992,6 +992,13 @@ app.delete<{ Params: { id: string }; Body: { confirmName?: string } }>("/api/nod
   return reply.code(204).send();
 });
 
+// The stored quota, returned at once so the dialog shows it before any read finishes.
+app.get<{ Params: { id: string } }>("/api/nodes/:id/quota", async (request, reply) => {
+  const node = database.listNodes().find((candidate) => candidate.id === request.params.id);
+  if (!node) return reply.code(404).send({ error: "节点不存在或已被删除" });
+  return { quota: nodeQuotas.peek(node) };
+});
+
 // Opening the quota dialog may read the node; refresh is the explicit, cooled-down re-read.
 app.post<{ Params: { id: string }; Body: { refresh?: boolean } }>("/api/nodes/:id/quota", async (request, reply) => {
   const node = database.listNodes().find((candidate) => candidate.id === request.params.id);
@@ -1970,6 +1977,23 @@ app.post("/api/notifications/read-all", async () => {
   const changed = database.markAllNotificationsRead(now()) > 0;
   if (changed) publish("notification.updated", "all");
   return { changed, ...database.conversationAttentionState(null) };
+});
+
+// Hides task center entries (never the conversations) until their next activity.
+app.post<{ Body: { all?: unknown; conversationIds?: unknown } }>("/api/task-center/clear", async (request, reply) => {
+  const body = request.body ?? {};
+  let conversationIds: string[] | null = null;
+  if (body.all !== true) {
+    const requested = body.conversationIds;
+    if (!Array.isArray(requested) || requested.length === 0 || requested.length > 500
+      || requested.some((id) => typeof id !== "string" || !id || id.length > 128)) {
+      return reply.code(400).send({ error: "请选择要清除的任务记录" });
+    }
+    conversationIds = [...new Set(requested as string[])];
+  }
+  const { cleared } = database.clearTaskCenter(conversationIds, now());
+  if (cleared.length > 0) publish("notification.updated", "task-center");
+  return { cleared: cleared.length, changed: cleared.length > 0, ...database.conversationAttentionState(null) };
 });
 
 app.post<{ Params: { id: string } }>("/api/notifications/:id/read", async (request, reply) => {

@@ -1,0 +1,10 @@
+/var/log/controller-center/*.log {
+  weekly
+  rotate 8
+  compress
+  delaycompress
+  missingok
+  notifempty
+  # systemd keeps the file open in append mode.
+  copytruncate
+}

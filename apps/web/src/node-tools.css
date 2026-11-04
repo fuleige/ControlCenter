@@ -28,6 +28,7 @@
 .node-terminal-identity > svg { color: #a7b8d0; }
 .node-terminal-identity h1 { margin: 0; font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .node-terminal-user { padding: 2px 6px; border: 1px solid #354151; border-radius: 4px; font-size: 11px; color: #a7b8d0; }
+.node-terminal-cwd { min-width: 0; overflow: hidden; color: #7f8ea3; font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
 .node-terminal-controls { display: flex; align-items: center; gap: 4px; }
 .node-terminal-toolbar .node-tool-button { min-height: 29px; padding: 4px 8px; font-size: 11px; background: transparent; color: #bac8da; border-color: transparent; }
 .node-terminal-toolbar .node-tool-button:hover { background: #242e3e; }
@@ -235,7 +236,7 @@
 .node-tool-buttons button:active:not(:disabled) { background: var(--accent-soft); }
 .node-tool-buttons button:disabled { color: var(--muted-light); background: #f7f9fc; box-shadow: none; cursor: default; }
 .node-tool-buttons button:disabled > svg { color: #a6b4c7; }
-.node-tool-buttons small { grid-column: 1 / -1; color: var(--muted); font-size: 10px; line-height: 1.5; }
+.node-tool-buttons small { grid-column: 1 / -1; overflow: hidden; color: var(--muted); font-size: 10px; line-height: 1.5; text-overflow: ellipsis; white-space: nowrap; }
 
 @media (max-width: 1100px) {
   .node-files-workspace { grid-template-columns: minmax(0, 1fr) 312px; gap: 12px; }
@@ -267,6 +268,6 @@
   .node-files-diagnostic-body { max-height: 280px; }
   .node-transfer-footer { padding: 8px 12px; }
   .node-terminal-toolbar { gap: 8px; padding-left: 8px; }
-  .node-terminal-user, .node-terminal-controls button span { display: none; }
+  .node-terminal-user, .node-terminal-cwd, .node-terminal-controls button span { display: none; }
   .node-terminal-toolbar .node-tool-connection { max-width: 150px; }
 }

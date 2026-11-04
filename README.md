@@ -26,7 +26,7 @@ Controller Center 与 Agent 各自维护版本号。仅 Web 或 Control Plane �
 
 - Web 使用随机管理员 Token 登录，服务端建立 HttpOnly 会话；管理员原始 Token 不进入前端构建、Local Storage 或 URL。
 - Web 可生成 10 分钟有效的节点注册 Token；有效期内可在列表查看、复制和确认注册状态，到期自动删除；Agent 首次注册后使用与固定节点 ID 绑定的独立长期凭证。
-- “设置 → 节点接入”按系统和架构展示已准备的 Agent 安装包，选择后可下载，并查看 Agent 版本、文件大小与 SHA-256；当前下载目录提供 v0.3.26 Linux x64/glibc 与 macOS ARM64 包（两者均待实机验证），并保留 v0.3.25 用于回退（用户已于 2026-10-30 确认其额度查询正常）；安装包不能跨系统使用。普通下载接口沿用管理员登录态，也支持复制一小时有效的安装包专用下载链接；验证范围见[本轮实机反馈](docs/node-tools-design.md#1019-linux-与-macos-实机反馈及提交前检查)。
+- “设置 → 节点接入”按系统和架构展示已准备的 Agent 安装包，选择后可下载，并查看 Agent 版本、文件大小与 SHA-256；当前下载目录提供 v0.3.27 Linux x64/glibc 与 macOS ARM64 包（两者均待实机验证），并保留 v0.3.26 用于回退；安装包不能跨系统使用。普通下载接口沿用管理员登录态，也支持复制一小时有效的安装包专用下载链接；验证范围见[本轮实机反馈](docs/node-tools-design.md#1019-linux-与-macos-实机反馈及提交前检查)。
 - Agent 注册、心跳、断线检测和自动重连；凭据被拒绝（未注册、已撤销或节点已删除）时停止重连并以退出码 78 退出。旧共享 Token 仅在显式设置 `AGENT_SHARED_TOKEN` 时兼容。
 - Agent 启动参数必须写明运行时 `codex` 或 `claude`（例如 `./agent.sh start claude`），没有默认值；未写、写错或同时写两个时拒绝启动，且不创建节点状态。Claude 运行时的行为与限制见 [Agent 客户端命令与配置](docs/agent-cli.md#5-claude-code-运行时)。
 - Agent 可在启动时显式传入 `--yolo`，以关闭 Codex 审批和沙箱（Claude 运行时对应 `bypassPermissions`）；节点会把当前权限模式上报给中心，Web 在节点名称旁持续显示“全权限”。
@@ -35,7 +35,7 @@ Controller Center 与 Agent 各自维护版本号。仅 Web 或 Control Plane �
 - Web 添加工作空间时由对应 Agent 验证目录存在、可读写并返回规范路径；每次创建会话或新任务前再次验证。
 - 每个会话固定绑定一个工作空间；Agent 更换启动目录后，新目录成为默认，仍被会话使用的旧默认目录作为历史工作空间保留。
 - 节点默认使用主机名，也可以在 Web 中设置持久化显示名称。
-- 节点栏的额度按钮按需查询该节点登录账号的套餐额度：Codex 通过 app-server `account/rateLimits/read`，按窗口时长（5 小时、每周等）命名，不假设 primary/secondary 的含义；Claude 通过 Agent SDK 的 `/usage` 数据（实验接口），优先展示服务端下发的额度行。只有点击时才查询，没有后台轮询或自动重试：成功结果 15 分钟内再次打开直接复用，手动刷新在成功后 1 分钟、失败后 10 秒内不可用（失败后 10 秒内重新打开也只显示失败），同节点并发请求合并为一次。最后有效数据与查询时间存入 Control Plane 数据库，离线节点可查看并标明数据时间；API Key 或云厂商登录显示“没有套餐额度”。需要 Agent v0.3.25 及以上。
+- 节点栏的额度按钮按需查询该节点登录账号的套餐额度：Codex 通过 app-server `account/rateLimits/read`，按窗口时长（5 小时、每周等）命名，不假设 primary/secondary 的含义；Claude 通过 Agent SDK 的 `/usage` 数据（实验接口），优先展示服务端下发的额度行。只有点击时才查询，没有后台轮询或自动重试：打开弹窗先显示数据库里的上次结果，需要重新查询时标明“刷新中”并保留旧数据，查询完成后替换；成功结果 15 分钟内再次打开直接复用，手动刷新在成功后 1 分钟、失败后 10 秒内不可用（失败后 10 秒内重新打开也只显示失败），同节点并发请求合并为一次。最后有效数据与查询时间存入 Control Plane 数据库，离线节点可查看并标明数据时间；API Key 或云厂商登录显示“没有套餐额度”。需要 Agent v0.3.25 及以上。
 - Codex（ChatGPT 登录）节点的额度弹窗列出额度重置券：可用张数及每张的获得时间、到期时间与状态，按到期先后排列。可自行选择一张点“使用”，确认框默认焦点为“不使用”，回车或 Esc 只会取消；确认后经 app-server `account/rateLimitResetCredit/consume` 兑换，并立即重新查询一次额度（不受刷新冷却限制）。每次尝试的 ID 即幂等号：超时、断线或控制中心重启导致结果未知时，对同一张券重试会沿用原请求，不会重复扣券；同一节点同时只允许一个重置操作。每次重置的券、时间与结果存入 Control Plane 数据库并在弹窗显示。Claude 没有对应接口。需要 Agent v0.3.26 及以上。
 - 节点、工作区、Conversation/Thread 和 Run/Turn 管理；历史会话支持搜索、重命名、置顶、筛选和删除。
 - 多节点、多对话；单个节点默认最多并行 5 个顶层任务。工作区已有任务时由用户确认是否仍要并发，确认后不再强制排队。
@@ -47,9 +47,10 @@ Controller Center 与 Agent 各自维护版本号。仅 Web 或 Control Plane �
 - 命令执行与文件修改的最小必要确认信息，以及 `request_user_input` 表单。
 - 任务追加指令、中止当前轮次和失败状态；中止后可在同一历史会话继续发起新轮次。
 - 主内容区消息中心按会话汇总，每个会话只有一条最新任务状态和回复摘要；桌面端保留全局节点菜单，隐藏当前节点的会话栏。完成、失败或等待操作仅在对应会话不可见时形成未读，返回并实际查看会话后自动清除。
-- 会话栏操作菜单可对未打开且已读的会话“标记未读”，同步显示会话红点、节点未读会话数和消息中心徽标；会话列表按置顶、未读、时间排序，消息中心未读优先。消息中心支持会话名称/节点名称搜索、节点与状态筛选、全部标为已读，以及失败任务幂等重新执行。
+- 会话栏操作菜单可对未打开且已读的会话“标记未读”，同步显示会话红点、节点未读会话数和消息中心徽标；会话列表按置顶、未读、时间排序，消息中心未读优先。消息中心支持会话名称/节点名称搜索、节点与状态筛选、全部标为已读，以及失败任务幂等重新执行。消息中心可“选择”后勾选多条“删除所选”，或“全部清除”：只从消息中心移除记录并标为已读，不删除会话；进行中和等待操作的任务不能清除，被清除的会话再有新的运行或通知时重新出现。
 - 已读、标记未读和全部已读成功后，直接使用响应里的权威状态与全量计数更新红点；列表排序随后通过 SSE 合并校准。已读刷新约 100ms，采用更早的待执行时间，旧查询不能覆盖已确认操作；不增加轮询或逐节点请求。
-- 全局快速切换支持按节点名称或会话名称搜索所有节点和跨节点历史会话；空关键词不加载历史会话，有关键词时最多返回 10 条会话结果。桌面端可使用 `Ctrl/Cmd + K`，移动端底部工具栏按“节点、消息、搜索、设置”排列，节点入口直接显示在线数/总数。
+- 全局快速切换支持按节点名称或会话名称搜索所有节点和跨节点历史会话；空关键词不加载历史会话，有关键词时最多返回 10 条会话结果。桌面端可使用 `Ctrl/Cmd + K`，移动端底部工具栏按“节点、消息、搜索、设置”排列，节点入口直接显示在线数/总数。移动端“节点”页直接显示当前会话，节点列表和历史会话分别从左侧抽屉打开（会话顶栏的“节点”“历史”按钮，再次点底部“节点”也可开关节点抽屉）；“消息”页只放消息中心，从中打开任务会切回“节点”页，两页各自保留状态。手机的返回键或返回手势逐层关闭：先关弹窗和菜单，再关设置、快速切换等浮层，再关侧栏（节点、历史、会话文件）和消息中心的选择模式；从“消息”打开的会话返回“消息”，“消息”页返回“节点”页。没有可关闭的内容时，第一次返回只提示“再按一次返回将离开控制中心”，2 秒内再按一次才离开页面。桌面浏览器的返回行为不变。桌面端会话区顶部显示会话名称、状态、节点和工作空间，并提供“终端”按钮。
+- 状态提示只用页面已有的数据，不增加服务端请求或轮询，统一为黄色“注意”、红色“危险”。上下文占用按模型窗口占比统一分级，不区分运行时：60% 起标黄“偏高”，80% 起标红“将满”并推荐压缩。等待审批或输入时，运行卡片、会话列表和消息中心使用琥珀色呼吸提示。节点栏中，Agent 低于本次 Web 构建所带版本时显示“↑”可升级；额度按钮依据本浏览器最近一次打开额度弹窗的结果，任一窗口达到 75% 标黄、90% 标红（已重置的窗口不计）；页面打开期间 10 分钟内重连 3 次及以上的节点标为“不稳定”；离线节点悬停显示最后在线时间。
 - 会话列表使用服务端名称搜索与游标分页，每页 50 条，浏览器最多缓存 300 条；更早会话继续通过名称搜索访问，不会下载或检索消息正文、代码和附件内容。
 - 消息中心汇总和排序后最多展示 200 个会话，未读计数统计完整数据，摘要最多 120 个字符；已读提醒保留 30 天、自动未读保留 90 天，手动未读保留至已读。标记更早会话可恢复提醒入口，任务时间与会话历史保留。
 - 默认模型和思考强度按 Codex、Claude 分别设置（Claude 初始为 Opus 5.5 + xhigh），节点不支持偏好模型时回退本机默认；设置页展示构建版本号。
@@ -121,24 +122,35 @@ npm run dev:web
 
 打开 `http://127.0.0.1:5174` 并使用上面的管理员 Token 登录。开发服务器会把同源 `/api`、`/agent/connect`、`/agent/enroll` 和附件下载代理到本机控制中心。如果开发版使用与控制面配置不同的 Origin，启动时通过 `CONTROL_PROXY_ORIGIN=https://control.example.com` 让开发代理重写 Origin，无需放宽生产控制面的 CORS 白名单。
 
-当共享控制面按 HTTPS 生产域名签发 `Secure` 会话 Cookie 时，5174 开发代理会把它转换为仅供本地 HTTP 使用的 `cc_dev_session` HttpOnly Cookie，并在转发请求时映射回控制面所需名称。因此 `http://localhost:5174` 与 `http://127.0.0.1:5174` 都可登录，且不会改变 5173 的生产 Cookie。
+当共享控制面按 HTTPS 生产域名签发 `Secure` 会话 Cookie 时，5174 开发代理会把它转换为仅供本地 HTTP 使用的 `cc_dev_session` HttpOnly Cookie，并在转发请求时映射回控制面所需名称。因此 `http://localhost:5174` 与 `http://127.0.0.1:5174` 都可登录，且不会影响 `https://c.llmdev.cn` 上的生产 Cookie。
 
-本机非容器部署可以同时保留生产版和开发版：
+### 生产环境与发布
+
+生产环境运行在 `root@186.244.240.41`（Ubuntu 24.04，Node.js 26），`c.llmdev.cn` 直接解析到该主机，2026-11-04 起不再经 SSH 隧道转发：
+
+- 代码位于 `/root/codes/ControlerCenter`，数据（SQLite、密钥、附件、备份）位于其中的 `data/`，Agent 安装包位于 `artifacts/`。
+- Control Plane 是 systemd 服务 `controller-center-control-plane`，只监听 `127.0.0.1:8787`，开机自启、崩溃自动拉起；日志写入 `/var/log/controller-center/control-plane.log`，按周轮转。服务固定使用 `PUBLIC_ORIGIN`/`CORS_ORIGIN=https://c.llmdev.cn` 与 `TRUST_PROXY=true`，主机级覆盖写在 `/etc/controller-center/control-plane.env`。
+- Nginx 是唯一的公网入口：443 终止 TLS，Web 静态文件来自 `/var/www/controller-center-web/current`，API、SSE、Agent WebSocket、节点注册与文件传输反向代理到回环端口；80 只做 HTTPS 跳转（防火墙当前未放行 80）。
+- 证书位于 `/etc/nginx/ssl/c.llmdev.cn/`（`fullchain.pem`、`key.pem`）。
+
+在开发机发布：当前工作区（含未提交改动）经 rsync 同步到生产主机，再在主机上安装依赖、编译并重启。主机上的 `data/`、`node_modules` 与编译产物不会被覆盖；依赖只在 `package-lock.json` 变化时重装，且只安装服务端用到的 workspace。
 
 ```bash
-# 构建并重启控制中心，固定带上生产域名白名单、公开 Origin 与代理信任配置
-npm run deploy:control-plane:production
-
-# 构建后发布到 Nginx，固定监听 5173；只有再次执行此命令才会更新生产页面
-npm run deploy:web:production
-
-# 源码热更服务，固定监听 5174
-CONTROL_PROXY_ORIGIN=https://control.example.com npm run dev:web
+npm run deploy:remote -- control-plane   # 只更新 Control Plane
+npm run deploy:remote -- web             # 只更新 Web（同时更新 Nginx 配置）
+npm run deploy:remote -- all             # 两者都更新（默认）
+npm run deploy:remote -- sync            # 只同步代码并安装依赖
 ```
 
-两个 Web 入口都代理到同一个 `8787` 控制面，因此共享 SQLite 数据、登录配置、节点、Agent 连接和附件。生产页面使用 `/var/www/controller-center-web/current` 指向的独立 release，编辑工作区源码不会自动改变已发布页面。
+可用 `CONTROLLER_CENTER_DEPLOY_HOST`、`CONTROLLER_CENTER_REMOTE_ROOT` 改变目标主机和目录。Agent 安装包仍在开发机用 Node.js 24 构建（`npm run package:agent`），`artifacts/*.tar.gz` 会随每次发布镜像到主机；Control Plane 重启后才会提供新版本下载。主机上的 `npm run deploy:control-plane:production`、`npm run deploy:web:production` 是上述命令在主机侧执行的步骤，也可登录主机直接运行。Web 发布只保留当前与上一个 release。
 
-生产控制中心不要直接执行 `node apps/control-plane/dist/index.js`。统一使用 `npm run deploy:control-plane:production`，脚本默认设置 `PUBLIC_ORIGIN=https://c.llmdev.cn`、`CORS_ORIGIN=https://c.llmdev.cn` 和 `TRUST_PROXY=true`，并在重启后检查健康状态及 CORS 响应。如需迁移域名，可通过 `CONTROLLER_CENTER_PUBLIC_ORIGIN` 覆盖公开地址，通过 `CONTROLLER_CENTER_CORS_ORIGIN` 配置逗号分隔的额外白名单。
+本机开发服务（5174）可以直接代理到生产控制面，共享节点、会话与登录：
+
+```bash
+CONTROL_PROXY_URL=https://c.llmdev.cn CONTROL_PROXY_ORIGIN=https://c.llmdev.cn npm run dev:web
+```
+
+生产控制中心不要直接执行 `node apps/control-plane/dist/index.js`，统一由 systemd 管理。
 
 若临时通过域名反向代理 Vite 开发服务，可用逗号分隔的 `WEB_ALLOWED_HOSTS` 配置 Host 白名单；仓库默认允许 `c.llmdev.cn`。生产部署仍应使用构建后的 Nginx Web 容器，而不是长期运行 Vite。
 
@@ -179,7 +191,7 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml exec control-
 Agent 需要直接访问本机 Codex、Git 和工作区，因此推荐作为宿主机服务运行，而不是放入容器。登录 Web 后进入“设置 → 节点接入”，可选择并下载匹配系统/CPU 架构/libc 的客户端安装包；该包已经包含编译结果、生产依赖和 PTY 原生模块，无需在节点上执行 `npm install` 或 TypeScript 编译。
 
 ```bash
-cc_agent_archive=controller-center-agent-v0.3.26-linux-x64-glibc.tar.gz
+cc_agent_archive=controller-center-agent-v0.3.27-linux-x64-glibc.tar.gz
 cc_agent_directory=${cc_agent_archive%.tar.gz}
 tar -xzf "$cc_agent_archive"
 sudo mv "$cc_agent_directory" /opt/controller-center-agent
@@ -299,7 +311,7 @@ Agent 日常运行须写明运行时 `codex` / `claude`，并支持 `--yolo` 和
 
 ## 节点终端与文件管理
 
-选择在线节点后，可通过“新开终端”和“节点文件”打开独立标签页。终端为真实 PTY，可正常使用 Vim/tmux 等已安装程序；每次新开，关闭或断线后结束，不提供历史恢复。文件管理提供目录浏览、批量上传/下载，单文件最大 1 GiB，整批同名覆盖一次确认。
+选择在线节点后，可通过“新开终端”和“节点文件”打开独立标签页。终端在当前会话的工作空间打开（新会话按已选的工作空间，未打开会话时为默认工作空间），桌面端会话标题栏的“终端”按钮同样如此；需要 Agent v0.3.27 及以上（`terminal_workspace_v1`），旧 Agent 在默认目录打开并提示升级。终端为真实 PTY，可正常使用 Vim/tmux 等已安装程序；每次新开，关闭或断线后结束，不提供历史恢复。文件管理提供目录浏览、批量上传/下载，单文件最大 1 GiB，整批同名覆盖一次确认。
 
 2026-10-08 已实现 WebRTC 直连上传/下载、开页检测和独立的传输方式选择，并更新生产 Web 与 Control Plane；节点 Agent 独立升级。Agent v0.3.17 起声明 `node_files_direct_v1`，旧 Agent 继续中转。可用时默认直连，已选直连任务失败后须用户确认才创建中转新任务并从头传输。直连下载在网页流式保存；初始选择中转仍交给 Chrome 原生下载。STUN 默认候选为 `stun:stun.cloudflare.com:3478`、`stun:global.stun.twilio.com:3478`、`stun:stun.l.google.com:19302`；可通过 `NODE_FILES_STUN_URLS` 覆盖，显式留空关闭 STUN。文件页显示可展开的诊断详情，失败时展开，并向浏览器控制台输出地址错误和连接阶段；单个 STUN 错误不直接判定整个直连不可用。v0.3.22 客户端新增会话 Fast 档位和估算输出速度，修正密集分块与暂停恢复的速度采样，保留发送排队修复及 Node 24 及以上运行支持；用户已于 2026-10-26 反馈该版本 Linux 与 macOS 包实测未发现异常；测试直连仍以两端实际设备和网络结果为准。完整生命周期、验证边界与生产发布记录见 [节点工具设计](docs/node-tools-design.md)。
 

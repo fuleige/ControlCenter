@@ -6,7 +6,7 @@ import path from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { WebSocket } from 'ws';
 import {
-  NODE_FILES_CAPABILITY, NODE_FILES_DIRECT_CAPABILITY, DEFAULT_NODE_FILES_STUN_URLS, TERMINAL_PTY_CAPABILITY, NODE_TOOL_LEASE_MS, TERMINAL_FRAME_BYTES, TERMINAL_WINDOW_BYTES,
+  NODE_FILES_CAPABILITY, NODE_FILES_DIRECT_CAPABILITY, DEFAULT_NODE_FILES_STUN_URLS, TERMINAL_PTY_CAPABILITY, TERMINAL_WORKSPACE_CAPABILITY, NODE_TOOL_LEASE_MS, TERMINAL_FRAME_BYTES, TERMINAL_WINDOW_BYTES,
   isRecord, type AgentNodeToolMessage, type NodeToolCommand, type NodeFileTaskView,
   type NodeUploadTarget, type NodeDownloadSource, type NodeDirectory, type NodeFileSignal, type NodeFileTransport,
 } from '@controller-center/protocol';
@@ -476,6 +476,7 @@ export class NodeTools {
     app.get<{ Params: { nodeId: string } }>('/api/node-tools/nodes/:nodeId/info', async (request) => {
       this.session(request); const nodeId = request.params.nodeId;
       return { online: this.options.connections.has(nodeId), terminal: this.options.connections.hasCapability(nodeId, TERMINAL_PTY_CAPABILITY),
+        terminalWorkspace: this.options.connections.hasCapability(nodeId, TERMINAL_WORKSPACE_CAPABILITY),
         files: this.options.connections.hasCapability(nodeId, NODE_FILES_CAPABILITY), direct: this.options.connections.hasCapability(nodeId, NODE_FILES_DIRECT_CAPABILITY) };
     });
     app.get<{ Params: { nodeId: string } }>('/api/node-tools/nodes/:nodeId/terminal', {
@@ -501,7 +502,10 @@ export class NodeTools {
           if (!this.options.session(request)) throw failure('登录状态已失效');
           if (value.action === 'open' && !requested) {
             if (![value.cols, value.rows].every((n) => typeof n === 'number' && Number.isInteger(n) && n >= 2 && n <= 500)) throw failure('终端尺寸无效');
-            requested = true; this.send(nodeId, { action: 'terminal.open', id: terminal.id, cols: value.cols as number, rows: value.rows as number });
+            if (value.workspaceId !== undefined && (typeof value.workspaceId !== 'string' || !value.workspaceId || value.workspaceId.length > 256 || /[\u0000-\u001f]/u.test(value.workspaceId))) throw failure('工作空间 ID 无效');
+            // Agents without the capability ignore the field and open in their default directory.
+            const workspaceId = typeof value.workspaceId === 'string' ? value.workspaceId : undefined;
+            requested = true; this.send(nodeId, { action: 'terminal.open', id: terminal.id, cols: value.cols as number, rows: value.rows as number, ...(workspaceId ? { workspaceId } : {}) });
           } else if (value.action === 'input' && terminal.opened) {
             if (typeof value.data !== 'string' || Buffer.byteLength(value.data) > TERMINAL_FRAME_BYTES) throw failure('终端输入过长');
             if (Date.now() - terminal.inputWindow > 1_000) { terminal.inputWindow = Date.now(); terminal.inputBytes = 0; }

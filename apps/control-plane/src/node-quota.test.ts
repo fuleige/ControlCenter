@@ -105,6 +105,28 @@ describe("NodeQuotas", () => {
     expect(state.reads).toBe(3);
   });
 
+  it("peeks at the stored result without reading and says when opening would read", async () => {
+    const { quotas, state, hold, release } = setup();
+    expect(quotas.peek(node)).toMatchObject({ report: null, reading: false, openWillRead: true });
+    expect(state.reads).toBe(0);
+    await quotas.read(node, "open");
+    state.now += 5 * 60_000;
+    expect(quotas.peek(node)).toMatchObject({ report, reading: false, openWillRead: false });
+    state.now += 10 * 60_000;
+    expect(quotas.peek(node)).toMatchObject({ report, openWillRead: true });
+    hold();
+    const opened = quotas.read(node, "open");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // The old report stays visible while the stale one is reread.
+    expect(quotas.peek(node)).toMatchObject({ report, reading: true });
+    release();
+    await expect(opened).resolves.toMatchObject({ reading: false, openWillRead: false });
+    state.online = false;
+    state.now += 60 * 60_000;
+    expect(quotas.peek(node)).toMatchObject({ online: false, report, openWillRead: false });
+    expect(state.reads).toBe(2);
+  });
+
   it("shares one read between concurrent requests", async () => {
     const { quotas, state, hold, release } = setup();
     hold();

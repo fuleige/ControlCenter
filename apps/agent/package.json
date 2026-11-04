@@ -1,6 +1,6 @@
 {
   "name": "@controller-center/agent",
-  "version": "0.3.26",
+  "version": "0.3.27",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",

@@ -46,6 +46,8 @@ export interface NodeRecord {
   status: "online" | "offline";
   accessMode?: "enrolled" | "revoked" | "legacy";
   lastSeenAt: string;
+  /** When the current Agent connection started; null while offline. */
+  connectedAt?: string | null;
   workspaces: Workspace[];
   models: ModelDescriptor[];
   capabilities?: string[];
@@ -69,6 +71,10 @@ export interface NodeQuota {
   resetSupported: boolean;
   /** A reset is running on this node, possibly started from another browser. */
   resetting: boolean;
+  /** A read of this node is in flight, possibly started from another browser. */
+  reading?: boolean;
+  /** Opening the dialog now would read the node, because the stored result is stale. */
+  openWillRead?: boolean;
   lastReset: NodeQuotaReset | null;
 }
 

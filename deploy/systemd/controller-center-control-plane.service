@@ -1,0 +1,27 @@
+[Unit]
+Description=Controller Center control plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/codes/ControlerCenter
+# Loopback only: Nginx terminates TLS and is the only public entry.
+Environment=CONTROL_HOST=127.0.0.1
+Environment=CONTROL_PORT=8787
+Environment=PUBLIC_ORIGIN=https://c.llmdev.cn
+Environment=CORS_ORIGIN=https://c.llmdev.cn
+Environment=TRUST_PROXY=true
+# Optional host-specific overrides, for example another domain.
+EnvironmentFile=-/etc/controller-center/control-plane.env
+ExecStart=/usr/bin/env node apps/control-plane/dist/index.js
+Restart=on-failure
+RestartSec=3
+# The process checkpoints SQLite and closes Agent connections on SIGTERM.
+TimeoutStopSec=15
+UMask=0027
+StandardOutput=append:/var/log/controller-center/control-plane.log
+StandardError=append:/var/log/controller-center/control-plane.log
+
+[Install]
+WantedBy=multi-user.target

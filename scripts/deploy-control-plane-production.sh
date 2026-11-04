@@ -1,124 +1,88 @@
 #!/usr/bin/env bash
+# Builds the Control Plane and (re)starts it as the systemd service
+# controller-center-control-plane, listening on 127.0.0.1:8787 behind Nginx.
+# Host-specific overrides (for example another domain) go to
+# /etc/controller-center/control-plane.env.
 set -euo pipefail
 
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "Production Control Plane deployment must run as root." >&2
   exit 1
 fi
-
-repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-script_path="$repository_root/scripts/deploy-control-plane-production.sh"
-node_binary="$(command -v node)"
-pid_file="${CONTROLLER_CENTER_CONTROL_PID_FILE:-/run/controller-center-control-plane.pid}"
-log_file="${CONTROLLER_CENTER_CONTROL_LOG_FILE:-/var/log/controller-center/control-plane.log}"
-production_origin="${CONTROLLER_CENTER_PUBLIC_ORIGIN:-https://c.llmdev.cn}"
-cors_origin="${CONTROLLER_CENTER_CORS_ORIGIN:-$production_origin}"
-trust_proxy="${CONTROLLER_CENTER_TRUST_PROXY:-true}"
-
-export PUBLIC_ORIGIN="$production_origin"
-export CORS_ORIGIN="$cors_origin"
-export TRUST_PROXY="$trust_proxy"
-
-is_control_process() {
-  local process_id="$1"
-  local process_cwd process_command
-  [[ "$process_id" =~ ^[0-9]+$ ]] && kill -0 "$process_id" 2>/dev/null || return 1
-  process_cwd="$(readlink -f "/proc/$process_id/cwd" 2>/dev/null || true)"
-  process_command="$(tr '\0' ' ' <"/proc/$process_id/cmdline" 2>/dev/null || true)"
-  process_command="${process_command% }"
-  [[ "$process_cwd" == "$repository_root" \
-    && "$process_command" == "$node_binary apps/control-plane/dist/index.js" ]]
-}
-
-if [[ "${1:-}" == "__run" ]]; then
-  cd "$repository_root"
-  umask 027
-  printf '%s\n' "$$" >"$pid_file"
-  exec "$node_binary" apps/control-plane/dist/index.js
+if [[ "$(ps -p 1 -o comm=)" != "systemd" ]]; then
+  echo "Production Control Plane deployment requires systemd." >&2
+  exit 1
 fi
 
-for required_command in curl setsid; do
+repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+service_name="controller-center-control-plane"
+unit_source="$repository_root/deploy/systemd/$service_name.service"
+unit_target="/etc/systemd/system/$service_name.service"
+environment_file="/etc/controller-center/control-plane.env"
+log_directory="/var/log/controller-center"
+control_url="http://127.0.0.1:8787"
+
+for required_command in curl node npm systemctl; do
   if ! command -v "$required_command" >/dev/null 2>&1; then
     echo "Missing required command: $required_command" >&2
     exit 1
   fi
 done
 
-install -d -m 0750 "$(dirname "$log_file")"
-touch "$log_file"
-chmod 0640 "$log_file"
+# The unit hardcodes the checkout path; refuse to start another checkout's build.
+if ! grep -qx "WorkingDirectory=$repository_root" "$unit_source"; then
+  echo "$unit_source expects a different checkout than $repository_root." >&2
+  exit 1
+fi
+
+# The CORS check below must use the Origin the service actually runs with.
+public_origin="https://c.llmdev.cn"
+if [[ -r "$environment_file" ]]; then
+  configured_origin="$(sed -n 's/^PUBLIC_ORIGIN=//p' "$environment_file" | tail -n 1)"
+  public_origin="${configured_origin:-$public_origin}"
+fi
 
 cd "$repository_root"
 npm run build -w @controller-center/protocol
 npm run build -w @controller-center/node-files
 npm run build -w @controller-center/control-plane
 
-control_pid=""
-if [[ -r "$pid_file" ]]; then
-  read -r candidate_pid <"$pid_file" || true
-  if is_control_process "$candidate_pid"; then
-    control_pid="$candidate_pid"
-  fi
+install -d -m 0750 "$log_directory"
+install -d -m 0755 /etc/controller-center
+install -D -m 0644 deploy/logrotate/controller-center /etc/logrotate.d/controller-center
+if ! cmp -s "$unit_source" "$unit_target"; then
+  install -D -m 0644 "$unit_source" "$unit_target"
+  systemctl daemon-reload
 fi
+systemctl enable --quiet "$service_name"
+systemctl restart "$service_name"
 
-if [[ -z "$control_pid" ]]; then
-  while read -r candidate_pid; do
-    [[ -n "$candidate_pid" ]] || continue
-    if is_control_process "$candidate_pid"; then
-      if [[ -n "$control_pid" ]]; then
-        echo "Found multiple Control Plane processes in $repository_root; refusing an ambiguous restart." >&2
-        exit 1
-      fi
-      control_pid="$candidate_pid"
-    fi
-  done < <(pgrep -f 'node apps/control-plane/dist/index.js$' || true)
-fi
-
-if [[ -n "$control_pid" ]]; then
-  kill -TERM "$control_pid"
-  for _attempt in $(seq 1 100); do
-    if ! kill -0 "$control_pid" 2>/dev/null; then break; fi
-    sleep 0.1
-  done
-  if kill -0 "$control_pid" 2>/dev/null; then
-    echo "Control Plane process $control_pid did not stop cleanly." >&2
-    exit 1
-  fi
-fi
-
-rm -f "$pid_file"
-setsid -f "$script_path" __run >>"$log_file" 2>&1 </dev/null
-
-new_pid=""
 for _attempt in $(seq 1 100); do
-  if [[ -r "$pid_file" ]]; then
-    read -r new_pid <"$pid_file" || true
-  fi
-  if is_control_process "$new_pid" \
-    && curl -fsS http://127.0.0.1:8787/readyz >/dev/null; then
+  if systemctl is-active --quiet "$service_name" \
+    && curl --noproxy '*' -fsS "$control_url/readyz" >/dev/null 2>&1; then
     break
   fi
   sleep 0.1
 done
 
-if ! is_control_process "$new_pid" \
-  || ! curl -fsS http://127.0.0.1:8787/readyz >/dev/null; then
-  echo "Control Plane failed its post-deployment health check. See $log_file." >&2
-  tail -n 80 "$log_file" >&2 || true
+if ! systemctl is-active --quiet "$service_name" \
+  || ! curl --noproxy '*' -fsS "$control_url/readyz" >/dev/null; then
+  echo "Control Plane failed its post-deployment health check." >&2
+  systemctl status "$service_name" --no-pager --lines=0 >&2 || true
+  tail -n 80 "$log_directory/control-plane.log" >&2 || true
   exit 1
 fi
 
-allowed_origin="$(curl -sS -D - -o /dev/null -H "Origin: $PUBLIC_ORIGIN" http://127.0.0.1:8787/api/auth/session \
+allowed_origin="$(curl --noproxy '*' -sS -D - -o /dev/null -H "Origin: $public_origin" "$control_url/api/auth/session" \
   | tr -d '\r' \
   | awk 'BEGIN { IGNORECASE=1 } /^Access-Control-Allow-Origin:/ { sub(/^[^:]+:[[:space:]]*/, ""); print; exit }')"
-if [[ "$allowed_origin" != "$PUBLIC_ORIGIN" ]]; then
+if [[ "$allowed_origin" != "$public_origin" ]]; then
   echo "Control Plane is healthy, but the production Origin was not accepted." >&2
   exit 1
 fi
 
 echo "Controller Center Control Plane deployed successfully"
-echo "PID: $new_pid"
-echo "PUBLIC_ORIGIN: $PUBLIC_ORIGIN"
-echo "CORS_ORIGIN: $CORS_ORIGIN"
-echo "TRUST_PROXY: $TRUST_PROXY"
-echo "Log: $log_file"
+echo "Service: $service_name (PID $(systemctl show -p MainPID --value "$service_name"))"
+echo "Listening: $control_url"
+echo "PUBLIC_ORIGIN: $public_origin"
+echo "Log: $log_directory/control-plane.log"

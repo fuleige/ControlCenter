@@ -7,6 +7,7 @@ import WebSocket from "ws";
 import {
   CONTROL_PROTOCOL_VERSION,
   TERMINAL_PTY_CAPABILITY,
+  TERMINAL_WORKSPACE_CAPABILITY,
   NODE_FILES_CAPABILITY,
   NODE_FILES_DIRECT_CAPABILITY,
   WORKSPACE_FILE_READ_CAPABILITY,
@@ -147,7 +148,13 @@ const emitNodeTool = (event: import("@controller-center/protocol").NodeToolEvent
   if (generation !== toolGeneration || !socket || socket.bufferedAmount > 512 * 1024) return false;
   return send({ type: "agent.nodeTool", generation, event });
 };
-const nodeTerminals = new NodeTerminals(defaultDirectory, emitNodeTool, Number(process.env.NODE_TERMINAL_LIMIT) || 8);
+// A terminal opens in the requested workspace, or in the default one when none is named.
+function terminalDirectory(workspaceId?: string): string {
+  if (!workspaceId) return defaultDirectory;
+  if (!workspaceRegistry.has(workspaceId)) throw new Error("该工作空间不在本节点的可用列表中，可能已被删除");
+  return workspaceFor(workspaceId).path;
+}
+const nodeTerminals = new NodeTerminals(terminalDirectory, emitNodeTool, Number(process.env.NODE_TERMINAL_LIMIT) || 8);
 let nodeFiles: NodeFiles | null = null;
 let heartbeatTimer: NodeJS.Timeout | null = null;
 let reconnectTimer: NodeJS.Timeout | null = null;
@@ -1138,7 +1145,7 @@ function connect(): void {
         maxConcurrentRuns: config.maxConcurrentRuns,
         workspaces: config.workspaces,
         models: availableModels,
-        capabilities: [WORKSPACE_FILE_READ_CAPABILITY, QUOTA_READ_CAPABILITY, ...(config.runtime === "codex" ? [QUOTA_RESET_CAPABILITY] : []), ...(availableModels.some((model) => model.supportsFastMode) ? [FAST_MODE_CAPABILITY] : []), ...(nodeTerminals.available ? [TERMINAL_PTY_CAPABILITY] : []), ...(nodeFiles ? [NODE_FILES_CAPABILITY] : []), ...(nodeFiles?.direct.available ? [NODE_FILES_DIRECT_CAPABILITY] : [])],
+        capabilities: [WORKSPACE_FILE_READ_CAPABILITY, QUOTA_READ_CAPABILITY, ...(config.runtime === "codex" ? [QUOTA_RESET_CAPABILITY] : []), ...(availableModels.some((model) => model.supportsFastMode) ? [FAST_MODE_CAPABILITY] : []), ...(nodeTerminals.available ? [TERMINAL_PTY_CAPABILITY, TERMINAL_WORKSPACE_CAPABILITY] : []), ...(nodeFiles ? [NODE_FILES_CAPABILITY] : []), ...(nodeFiles?.direct.available ? [NODE_FILES_DIRECT_CAPABILITY] : [])],
       },
     });
   });

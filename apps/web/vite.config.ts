@@ -4,6 +4,8 @@ import react from "@vitejs/plugin-react";
 
 // The displayed version is fixed when Vite starts; restart the dev server after a version bump.
 const { version } = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")) as { version: string };
+// The Agent version this checkout packages, so the node list can flag older Agents without asking the server.
+const { version: agentVersion } = JSON.parse(readFileSync(new URL("../agent/package.json", import.meta.url), "utf8")) as { version: string };
 const allowedHosts = (process.env.WEB_ALLOWED_HOSTS ?? "c.llmdev.cn")
   .split(",")
   .map((host) => host.trim())
@@ -56,6 +58,7 @@ export default defineConfig({
   plugins: [react()],
   define: {
     __APP_VERSION__: JSON.stringify(version),
+    __AGENT_VERSION__: JSON.stringify(agentVersion),
   },
   build: {
     rollupOptions: {

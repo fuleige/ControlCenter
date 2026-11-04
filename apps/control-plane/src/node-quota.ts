@@ -61,6 +61,10 @@ export interface NodeQuotaView {
   resetSupported: boolean;
   /** A reset is running on this node, possibly started from another browser. */
   resetting: boolean;
+  /** A read of this node is in flight, possibly started from another browser. */
+  reading: boolean;
+  /** Opening the dialog now would read the node, because the stored result is stale. */
+  openWillRead: boolean;
   lastReset: Pick<NodeQuotaResetRecord, "creditId" | "creditLabel" | "requestedAt" | "finishedAt" | "outcome" | "error"> | null;
 }
 
@@ -105,6 +109,11 @@ export class NodeQuotas {
 
   constructor(private readonly dependencies: NodeQuotaDependencies) {
     this.now = dependencies.now ?? Date.now;
+  }
+
+  /** The stored result, without contacting the node, so the dialog can show it at once. */
+  peek(node: QuotaNode): NodeQuotaView {
+    return this.view(node);
   }
 
   async read(node: QuotaNode, mode: "open" | "refresh"): Promise<NodeQuotaView> {
@@ -198,11 +207,12 @@ export class NodeQuotas {
       : Boolean(node.capabilities?.includes(capability));
     const reset = this.dependencies.database.latestNodeQuotaReset(node.id);
     const resetting = this.resets.has(node.id);
+    const supported = capable(QUOTA_READ_CAPABILITY);
     return {
       nodeId: node.id,
       runtime: node.runtime,
       online,
-      supported: capable(QUOTA_READ_CAPABILITY),
+      supported,
       report: state?.report ?? null,
       succeededAt: state?.succeededAt ?? null,
       attemptedAt: state?.attemptedAt ?? null,
@@ -210,6 +220,8 @@ export class NodeQuotas {
       refreshWaitMs: quotaRefreshWaitMs(state, this.now()),
       resetSupported: node.runtime === "codex" && capable(QUOTA_RESET_CAPABILITY),
       resetting,
+      reading: this.reads.has(node.id),
+      openWillRead: online && supported && quotaOpenNeedsRead(state ?? null, this.now()),
       lastReset: reset && {
         creditId: reset.creditId,
         creditLabel: reset.creditLabel,
