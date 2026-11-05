@@ -66,6 +66,7 @@ interface ActiveRun {
   threadId: string;
   turnId: string;
   lastProgressPhase?: string;
+  lastProgressLabel?: string;
   lastError?: { code: RunErrorCode; message: string };
 }
 
@@ -289,8 +290,9 @@ function contextFor(params: unknown): { threadId?: string; turnId?: string; conv
 }
 
 function reportProgress(run: ActiveRun, phase: RunProgressPhase, label: string): void {
-  if (run.lastProgressPhase === phase) return;
+  if (run.lastProgressPhase === phase && run.lastProgressLabel === label) return;
   run.lastProgressPhase = phase;
+  run.lastProgressLabel = label;
   emitDurable({
     type: "run.progress",
     conversationId: run.conversationId,
@@ -423,6 +425,14 @@ function handleNotification(notification: AppServerNotification): void {
   }
 
   if (context.run) {
+    if (notification.method === "turn/backgroundTasks/updated") {
+      const background = isRecord(notification.params) ? notification.params : {};
+      const count = typeof background.count === "number" ? background.count : 0;
+      const description = stringField(background, "description");
+      reportProgress(context.run, "working", count > 0
+        ? `后台任务运行中（${count}）${description ? `：${description.slice(0, 160)}` : ""}`
+        : "后台任务已结束，正在等待 Claude 整理结果");
+    }
     if (notification.method === "turn/plan/updated") reportProgress(context.run, "analyzing", "正在分析任务");
     if (notification.method === "item/started") {
       const itemType = stringField(item, "type");

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import type { Terminal as XtermTerminal } from '@xterm/xterm';
@@ -46,10 +46,12 @@ function TerminalPage({ nodeId, name, workspaceId, workspaceUnsupported }: { nod
   const container = useRef<HTMLDivElement>(null); const connection = useRef<WebSocket | null>(null);
   const terminalInstance = useRef<XtermTerminal | null>(null); const terminalEnded = useRef(false);
   const fullscreenRequestId = useRef(0);
+  const copyAnchor = useRef<{ x: number; y: number } | null>(null);
+  const copyToast = useRef<HTMLParagraphElement>(null);
   const keyboard = (navigator as Navigator & { keyboard?: { lock(keys: string[]): Promise<void>; unlock(): void } }).keyboard;
   const [status, setStatus] = useState('正在启动终端…'); const [user, setUser] = useState(''); const [cwd, setCwd] = useState(''); const [ended, setEnded] = useState(false);
   const [fullscreen, setFullscreen] = useState(false); const [screenError, setScreenError] = useState('');
-  const [copyNotice, setCopyNotice] = useState<{ success: boolean; message: string } | null>(null);
+  const [copyNotice, setCopyNotice] = useState<{ success: boolean; message: string; anchor: { x: number; y: number } } | null>(null);
   const [workspaceNotice, setWorkspaceNotice] = useState(workspaceUnsupported);
   useEffect(() => {
     if (!workspaceNotice) return;
@@ -58,8 +60,25 @@ function TerminalPage({ nodeId, name, workspaceId, workspaceUnsupported }: { nod
   }, [workspaceNotice]);
   useEffect(() => {
     if (!copyNotice) return;
-    const timer = window.setTimeout(() => setCopyNotice(null), copyNotice.success ? 2000 : 6000);
+    const timer = window.setTimeout(() => setCopyNotice(null), copyNotice.success ? 1000 : 6000);
     return () => window.clearTimeout(timer);
+  }, [copyNotice]);
+  useLayoutEffect(() => {
+    const toast = copyToast.current;
+    const screen = container.current?.closest<HTMLElement>('.terminal-page');
+    if (!copyNotice || !toast || !screen) return;
+    const position = () => {
+      const bounds = screen.getBoundingClientRect();
+      const x = copyNotice.anchor.x - bounds.left; const y = copyNotice.anchor.y - bounds.top;
+      toast.style.left = `${Math.max(10, Math.min(x + 14, bounds.width - toast.offsetWidth - 10))}px`;
+      const below = y + 18;
+      const top = below + toast.offsetHeight <= bounds.height - 10 ? below : y - toast.offsetHeight - 14;
+      toast.style.top = `${Math.max(48, Math.min(top, bounds.height - toast.offsetHeight - 10))}px`;
+    };
+    position();
+    const observer = new ResizeObserver(position);
+    observer.observe(screen);
+    return () => observer.disconnect();
   }, [copyNotice]);
   useEffect(() => {
     const changed = () => {
@@ -153,6 +172,8 @@ function TerminalPage({ nodeId, name, workspaceId, workspaceUnsupported }: { nod
         const text = terminal.getSelection();
         if (!text) return;
         const requestId = ++copyRequestId;
+        const bounds = container.current!.getBoundingClientRect();
+        const anchor = copyAnchor.current ?? { x: bounds.left + bounds.width / 2, y: bounds.top + bounds.height / 2 };
         let notice: { success: boolean; message: string };
         try {
           await navigator.clipboard.writeText(text);
@@ -160,7 +181,7 @@ function TerminalPage({ nodeId, name, workspaceId, workspaceUnsupported }: { nod
         } catch (reason) {
           notice = { success: false, message: `复制失败：${clipboardFailureReason(reason)}。可使用右键菜单复制。` };
         }
-        if (active && requestId === copyRequestId) setCopyNotice(notice);
+        if (active && requestId === copyRequestId) setCopyNotice({ ...notice, anchor });
       });
       const resize = new ResizeObserver(() => { try { fit.fit(); if (opened && !terminalEnded.current) send({ action: 'resize', cols: terminal.cols, rows: terminal.rows }); } catch { /* disposed */ } });
       resize.observe(container.current);
@@ -186,9 +207,11 @@ function TerminalPage({ nodeId, name, workspaceId, workspaceUnsupported }: { nod
   </header><div className="node-terminal-notifications">
     {screenError && <p className="node-terminal-toast" role="alert">{screenError}</p>}
     {workspaceNotice && <p className="node-terminal-toast" role="status">该节点的 Agent 版本不支持按工作空间打开终端，已在默认目录打开；升级 Agent 后生效</p>}
-    {copyNotice && <p className="node-terminal-toast node-terminal-copy-toast" role={copyNotice.success ? 'status' : 'alert'} data-state={copyNotice.success ? 'success' : 'error'}>{copyNotice.message}</p>}
   </div>
-    <div className={`node-terminal ${ended ? 'node-terminal-ended' : ''}`} aria-label={ended ? '终端输出（已结束，只读）' : '交互终端'} ref={container} />
+    {copyNotice && <p ref={copyToast} className="node-terminal-toast node-terminal-copy-toast" role={copyNotice.success ? 'status' : 'alert'} data-state={copyNotice.success ? 'success' : 'error'}>{copyNotice.message}</p>}
+    <div className={`node-terminal ${ended ? 'node-terminal-ended' : ''}`} aria-label={ended ? '终端输出（已结束，只读）' : '交互终端'} ref={container}
+      onPointerMove={(event) => { copyAnchor.current = { x: event.clientX, y: event.clientY }; }}
+      onPointerDown={(event) => { copyAnchor.current = { x: event.clientX, y: event.clientY }; }} />
     {ended && <div className="node-terminal-ended-notice">终端已结束 · 已显示的输出保留，可选中复制。点击“新开终端”开始新的 Shell。</div>}</>;
 }
 type Row = TransferRow;

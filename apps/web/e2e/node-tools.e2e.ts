@@ -546,9 +546,14 @@ test('终端拖选结束自动复制且清空选区与只读输出保持可用',
   const notice = page.locator('.node-terminal-copy-toast');
   await expect(notice).toHaveText('复制成功');
   await expect(notice).toHaveAttribute('data-state', 'success');
+  const toastBounds = (await notice.boundingBox())!;
+  expect(Math.abs(toastBounds.x - (bounds.x + bounds.width))).toBeLessThan(40);
+  expect(Math.abs(toastBounds.y - (bounds.y + bounds.height / 2))).toBeLessThan(50);
+  expect(toastBounds.x + toastBounds.width).toBeLessThanOrEqual(1440);
+  expect(toastBounds.y + toastBounds.height).toBeLessThanOrEqual(900);
   expect(await page.locator('.node-terminal').boundingBox()).toEqual(terminalBounds);
   await expect(input).toBeFocused();
-  await expect(notice).toBeHidden({ timeout: 4000 });
+  await expect(notice).toBeHidden({ timeout: 1500 });
   await page.mouse.click(bounds.x + 1, bounds.y + bounds.height / 2);
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(marker);
   await page.keyboard.insertText('printf "AFTER_AUTO_COPY_OK\\n"'); await page.keyboard.press('Enter');
@@ -610,7 +615,8 @@ test('复制失败展示具体原因且后续成功可以替换错误提示', as
   const notice = page.locator('.node-terminal-copy-toast');
   for (const marker of ['FIRST_COPY_FAILED', 'SECOND_COPY_OK']) {
     await page.keyboard.insertText(`printf '%s\\n' ${marker}`); await page.keyboard.press('Enter');
-    const text = page.locator('.xterm-rows').getByText(marker, { exact: true }).last(); await expect(text).toBeVisible();
+    const text = page.locator('.xterm-rows').getByText(marker, { exact: true }).last();
+    await expect(text).toBeVisible();
     const bounds = (await text.boundingBox())!;
     await page.mouse.dblclick(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
     if (marker === 'FIRST_COPY_FAILED') {
@@ -622,6 +628,25 @@ test('复制失败展示具体原因且后续成功可以替换错误提示', as
     }
     await expect(input).toBeFocused();
   }
+});
+test('复制失败提示在缩小窗口后保持可见', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => { throw new Error('系统剪贴板暂时不可用'); } } });
+  });
+  await page.goto(`${harness.origin}/nodes/node/terminal`);
+  await expect(page.getByRole('status')).toHaveText('已连接');
+  await page.keyboard.insertText('printf "RESIZE_COPY_NOTICE\\n"'); await page.keyboard.press('Enter');
+  const text = page.locator('.xterm-rows').getByText('RESIZE_COPY_NOTICE', { exact: true }).last();
+  await expect(text).toBeVisible();
+  const bounds = (await text.boundingBox())!;
+  await page.mouse.dblclick(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+  const notice = page.locator('.node-terminal-copy-toast');
+  await expect(notice).toHaveAttribute('data-state', 'error');
+  await page.setViewportSize({ width: 320, height: 220 });
+  await expect.poll(async () => {
+    const bounds = (await notice.boundingBox())!;
+    return bounds.x >= 0 && bounds.x + bounds.width <= 320 && bounds.y >= 0 && bounds.y + bounds.height <= 220;
+  }).toBe(true);
 });
 test('旧键盘锁定请求迟到不会影响后来进入的全屏或工具栏焦点', async ({ page }) => {
   await page.addInitScript(() => {

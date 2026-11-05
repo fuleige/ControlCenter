@@ -1,6 +1,6 @@
 # Agent 客户端命令与配置
 
-本文档对应 Agent `v0.3.27`，适用于 Linux 和 macOS 上直接运行的 Node Agent。v0.3.23 起日常运行必须写明运行时 `codex` 或 `claude`，没有默认值；Claude 运行时见[第 5 节](#5-claude-code-运行时)。Controller Center 与 Agent 独立发布，只有 Agent 运行代码、安装内容或协议兼容性变化时才需要升级 Agent。客户端包含首次注册和日常运行两个独立命令；除共同支持的 `--codex-proxy-only` 外，应按各自的参数表使用。
+本文档对应 Agent `v0.3.29`，适用于 Linux 和 macOS 上直接运行的 Node Agent。v0.3.23 起日常运行必须写明运行时 `codex` 或 `claude`，没有默认值；Claude 运行时见[第 5 节](#5-claude-code-运行时)。Controller Center 与 Agent 独立发布，只有 Agent 运行代码、安装内容或协议兼容性变化时才需要升级 Agent。客户端包含首次注册和日常运行两个独立命令；除共同支持的 `--codex-proxy-only` 外，应按各自的参数表使用。
 
 `AGENT_DATA_DIR` 不是必填项，省略时使用当前用户的 `~/.controller-center-agent`。它保存节点 ID、注册凭证、可靠队列和附件缓存，必须在注册与后续启动之间保持不变。它不决定 Codex 工作空间：Agent 的启动目录才是默认工作空间。正式使用不建议把状态默认放到当前目录，否则从不同项目启动时可能产生不同节点身份；隔离测试时可以显式指定当前目录下的绝对路径，例如先执行 `export AGENT_DATA_DIR="$PWD/test-data"`。
 
@@ -26,6 +26,16 @@ sudo mv "$cc_agent_directory" /opt/controller-center-agent
 源码仓库执行 `npm run build` 时会自动生成 `artifacts/controller-center-agent-v<版本>-<系统架构>.tar.gz`；只构建客户端包可执行 `npm run package:agent`。常规构建只生成当前构建机目标的包，并在打包后实际启动 PTY 与调整尺寸。正式 macOS 发布需在 macOS 验证；Linux 包也需要匹配 libc。`BUILD-INFO.json` 记录构建目标、Node.js 与 glibc 版本。下载页同时展示 SHA-256，可在节点上用 `sha256sum`（Linux）或 `shasum -a 256`（macOS）核对。
 
 每次新包成功生成后自动清理同一输出目录的其他版本安装包与源码归档，保留当前 Agent 版本和上一个版本（便于回退）的各系统/架构包；构建失败不删除原包。已有包可执行 `npm run clean:agent-packages` 清理，未生成当前版本安装包时会拒绝清理。`AGENT_PACKAGE_OUTPUT_DIR` 可指定独立输出目录，清理不会跨目录。
+
+v0.3.29 补强 Claude 进程清理与会话互斥：由兼容/后台定时器结束轮次时也安排 CLI 退出超时保护；关闭运行时会中止已完成但仍未退出的进程；等待旧进程超时后拒绝启动下一轮或删除会话，并保留原进程的退出等待链；删除期间禁止新任务/压缩，压缩前异步检查后再次核对会话占用。SDK 仍为 `0.3.318`，协议仍为 v5，Codex 执行逻辑未改。
+
+v0.3.29 验证：26 项 Claude 运行时回归、全项目类型检查、全项目测试与 9 项终端浏览器测试通过；Claude Code 2.1.318 / Opus / xhigh 隔离实测通过后台任务结果回传、恢复会话和末尾追加指令。Linux x64/glibc 包 SHA-256 `fac147c62d50b0fd245a328a375c2c9f7160d8870f7ec0cd7332417eda87c052`，已通过 PTY / WebRTC 打包检查；macOS ARM64 预览包 SHA-256 `64b2ea03c77dbd0758f062687b99005c3a391fa2bd75ac52ae289d517008a7b0`，待 Mac 实机验证。Web 的终端复制成功提示调整为 1 秒（失败仍为 6 秒），并在窗口尺寸变化时重新定位以保持可见。
+
+2026-11-05 v0.3.29 已发布到生产：Web release 为 `20261105T073832Z-89827`，Control Plane 在无活动任务时于 07:39:54 UTC 重启以刷新下载元数据。公网健康检查、1 秒复制成功提示的静态资源核对、Linux/macOS 两个新包的实际下载及 SHA-256 校验均通过。保留 v0.3.28 回退包；`A6000DEV`、`Video_TestB` 的 Claude 节点仍离线并上报 v0.3.27，本次未启动或重启这些节点，节点端需使用 v0.3.29 后生效。
+
+v0.3.28 将 Claude Agent SDK 从 `0.3.310` 升级至 `0.3.318`，开启并以 `session_state_changed: idle` 判断轮次结束，修复恢复会话的空结果及轮次末尾追加消息导致提前结束、丢失回复的问题。后台任务通过现有进度协议显示数量和状态，在本轮内保持运行并接收完成后的回复；后台等待上限为 30 分钟，中止仍会停止进程并丢弃未处理输入。旧版 CLI 未发送状态事件时兼容回退并输出升级提示。轮次生命周期日志保存在运行时数据目录的 `claude-runtime.jsonl`（5 MiB 轮转，保留一个旧文件，不记录提示词和回复）。协议仍为 v5，无需升级 Control Plane。
+
+2026-11-05 发布 v0.3.28：Linux x64/glibc 包 SHA-256 `8bbab61f3dce36eadcaf1ff73da746302f26d32ce8cb55ff83257963a95c42c6`，已通过 PTY、WebRTC 打包检查及 Claude Code 2.1.318 / Opus / xhigh 隔离实测（后台结果回传、恢复会话、末尾追加指令）；Claude 运行时 21 项回归测试、全项目类型检查和终端 8 项浏览器测试通过。macOS ARM64 预览包 SHA-256 `e01d211fd15de0f5b0e0fa6dc33772818de9ce1405ffc7fd9361dcd2558b34e4`，已检查官方原生模块的完整性、架构与执行权限，待 Mac 实机验证。生产 Web 已发布至 `root@186.244.240.41` 的 `/var/www/controller-center-web/releases/20261105T071914Z-88605`；Control Plane 在确认无活动任务后于 07:20:49 UTC 重启，以加载新版下载元数据，公网健康检查及两个安装包下载哈希验证通过。此次未启动或升级离线节点；发布时 `A6000DEV`、`Video_TestB` 的 Claude Agent 仍为 v0.3.27，节点端需另用新包启动后生效。
 
 v0.3.27 让终端在指定工作空间打开（能力标记 `terminal_workspace_v1`，协议仍为 v5）：`terminal.open` 可带工作空间 ID，Agent 只接受本节点已登记的工作空间，按与会话相同的规则校验路径后作为 Shell 启动目录；不带 ID 时仍为默认工作空间，未登记或路径失效时返回明确错误、不启动 Shell。旧 Agent 忽略该字段，在默认目录打开。2026-11-04 生成，Linux x64/glibc 包 SHA-256 `76f0880d9db8cd4614d929c466a754a49d6d55d1b27a08a6bc90047469151832`（已通过打包 PTY 与 WebRTC 检查），macOS ARM64 包 SHA-256 `845edf1d8ed25d83b5090dd67f22832cdadc62bfe44565b40a2c19b9c61c5bad`（预览包，待 macOS 实机验证）。
 
@@ -231,7 +241,7 @@ ExecStart=/usr/bin/node /opt/controller-center-agent/dist/index.js claude --yolo
 运行时选择 `claude` 时，Agent 通过官方 Claude Agent SDK（`@anthropic-ai/claude-agent-sdk`，版本锁定）驱动节点本机已安装的 `claude` CLI。安装包不附带 SDK 自带的 Claude Code 二进制，节点需自行安装 Claude Code，并以 Agent 的运行用户完成登录（凭据在该用户的 `~/.claude`，不会发送到控制中心）。协议仍为 v5：Agent 把 Claude Code 的事件转换为现有的会话、进度、审批和用量消息，并在握手中上报 `runtime: "claude"` 和所属机器 `machineId`；Control Plane 保存后在节点 API 返回，Web 显示节点运行时及 CLI 版本，并把相关文案显示为 Claude。
 
 - **会话**：每个 Controller Center 会话对应一个 Claude Code 会话，二者 ID 相同，记录保存在 `~/.claude/projects/` 下，可在本机 `claude --resume` 中看到。Agent 在 `AGENT_DATA_DIR/runtimes/claude/claude-threads.json` 记录会话所属工作空间与最近用量。删除会话会同时删除对应的 Claude Code 会话文件。
-- **进程模型**：每轮任务启动一个 Claude Code 进程并恢复该会话，轮次结束后关闭（进程 3 秒内未自行退出则强制结束）。因此 Claude 在该轮中启动的后台命令或后台子任务会随轮次结束停止，不会在轮次之间继续运行。同一会话的下一轮和删除操作会等上一轮进程退出后再执行，避免两个进程同时写入同一会话文件。
+- **进程模型**：每轮任务启动一个 Claude Code 进程并恢复该会话，以会话 `idle` 事件判断前台结束；后台任务仍运行时保持本轮和输入流打开，网页显示后台数量及进度，后续任务通知和模型回复继续归入本轮。后台任务集合清空并处理完后续回复后结束轮次；后台等待超过 30 分钟时报错并停止进程。环境类监听器（ambient）不计入活动任务。轮次结束后关闭进程，3 秒内未自行退出则强制结束。当前仍非会话常驻进程，跨轮次的永久监听和无限定时任务不受支持。同一会话的下一轮和删除操作会等上一轮进程退出后再执行，避免两个进程同时写入同一会话文件。
 - **设置与系统提示**：使用 Claude Code 自带系统提示，并像 CLI 一样加载用户、项目和本地设置（`CLAUDE.md`、权限规则、Hooks、MCP 服务器）。设置中已允许的工具不会再向 Web 请求审批。
 - **审批**：默认（`--safe`）使用 `acceptEdits`：工作区内的文件修改自动允许；需要确认的命令、工作区外的修改、联网和其他工具显示为 Web 确认卡片，“本会话允许”只在当前 Agent 进程内对同一会话生效。Claude 的提问工具 `AskUserQuestion` 显示为输入表单。`--yolo` 使用 `bypassPermissions`；以 root 运行时 Claude Code 默认拒绝该模式，Agent 会仅为 Claude 子进程设置 `IS_SANDBOX=1`（运维已显式设置该变量时保留原值），启动日志会提示。
 - **追加指令与中止**：追加指令进入 Claude Code 的消息队列，在工具调用之间并入当前轮次。中止会结束当前进程；中止前已排队、尚未处理的追加指令随之丢弃。

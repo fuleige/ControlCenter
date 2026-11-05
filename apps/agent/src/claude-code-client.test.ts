@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +11,7 @@ interface FakeSession {
   options: Record<string, any>;
   nextPrompt(): Promise<Record<string, any> | undefined>;
   interrupted: Promise<void>;
+  aborted: Promise<void>;
 }
 
 const sdk = vi.hoisted(() => ({
@@ -33,6 +34,7 @@ vi.mock("@anthropic-ai/claude-agent-sdk", () => ({
         return next.done ? undefined : next.value;
       },
       interrupted: new Promise((resolve) => { interrupt = resolve; }),
+      aborted: new Promise((resolve) => { options.abortController?.signal.addEventListener("abort", () => resolve(), { once: true }); }),
     };
     const generator = sdk.script!(session);
     return Object.assign(generator, {
@@ -61,12 +63,14 @@ const {
 } = await import("./claude-code-client.js");
 
 const directories: string[] = [];
+const clients: InstanceType<typeof ClaudeCodeClient>[] = [];
 
 function createClient(yolo = false) {
   const dataDirectory = mkdtempSync(path.join(os.tmpdir(), "controller-center-claude-"));
   directories.push(dataDirectory);
   // Any executable satisfies the path check; the SDK itself is mocked.
   const client = new ClaudeCodeClient("/bin/sh", yolo, dataDirectory);
+  clients.push(client);
   const notifications: AppServerNotification[] = [];
   const requests: AppServerRequest[] = [];
   client.on("notification", (notification: AppServerNotification) => notifications.push(notification));
@@ -75,7 +79,7 @@ function createClient(yolo = false) {
 }
 
 async function waitFor<T>(read: () => T | undefined, label: string): Promise<T> {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
+  for (let attempt = 0; attempt < 600; attempt += 1) {
     const value = read();
     if (value !== undefined) return value;
     await new Promise((resolve) => setTimeout(resolve, 5));
@@ -86,6 +90,16 @@ async function waitFor<T>(read: () => T | undefined, label: string): Promise<T> 
 function textOf(prompt: Record<string, any> | undefined): string {
   const content = prompt?.message?.content;
   return Array.isArray(content) ? content.map((block: any) => block.text ?? "").join("") : "";
+}
+
+function state(value: "running" | "idle" | "requires_action"): Record<string, unknown> {
+  return { type: "system", subtype: "session_state_changed", state: value };
+}
+
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
 }
 
 function result(extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -114,6 +128,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  for (const client of clients.splice(0)) client.close();
+  vi.useRealTimers();
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 
@@ -146,6 +162,7 @@ describe("Claude Code runtime client", () => {
       yield { type: "user", parent_tool_use_id: null, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu1", content: "a" }] } };
       yield { type: "stream_event", parent_tool_use_id: null, event: { type: "message_delta", usage: { output_tokens: 5 } } };
       yield result();
+      yield state("idle");
       expect(await session.nextPrompt()).toBeUndefined();
     };
     const { client, notifications, requests } = createClient();
@@ -182,6 +199,7 @@ describe("Claude Code runtime client", () => {
       settings: { fastMode: true },
       permissionMode: "acceptEdits",
       includePartialMessages: true,
+      env: { CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1", PATH: process.env.PATH },
       systemPrompt: { type: "preset", preset: "claude_code" },
     });
     expect(options.model).toBeUndefined();
@@ -220,6 +238,7 @@ describe("Claude Code runtime client", () => {
       await session.interrupted;
       releaseInterrupt();
       yield result({ subtype: "error_during_execution", is_error: true, errors: ["interrupted"] });
+      yield state("idle");
     };
     const { client, notifications } = createClient(true);
     const thread = await client.request<{ thread: { id: string } }>("thread/start", { cwd: "/workspace" });
@@ -249,6 +268,7 @@ describe("Claude Code runtime client", () => {
       await session.nextPrompt();
       yield { type: "assistant", parent_tool_use_id: null, error: "authentication_failed", message: { id: "m1", content: [{ type: "text", text: "Invalid API key · Please run /login" }] } };
       yield result({ is_error: true, result: "Invalid API key · Please run /login", modelUsage: {} });
+      yield state("idle");
     };
     const { client, notifications } = createClient();
     const thread = await client.request<{ thread: { id: string } }>("thread/start", { cwd: "/workspace" });
@@ -263,9 +283,332 @@ describe("Claude Code runtime client", () => {
     await expect(client.request("thread/resume", { threadId: "../../etc" })).rejects.toThrow("无效");
     await expect(client.request("unknown/method", {})).rejects.toMatchObject({ code: -32601 });
   });
+
+  it("discards unconsumed steering inputs on interrupt while background tasks are running", async () => {
+    const ready = gate(); const drained = gate();
+    sdk.script = async function* (session) {
+      await session.nextPrompt(); yield state("running");
+      yield { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "job", description: "job", task_type: "local_bash" }] };
+      ready.resolve(); await session.interrupted;
+      yield result({ is_error: true, result: "interrupted" }); yield state("idle");
+      expect(await session.nextPrompt()).toBeUndefined(); drained.resolve();
+    };
+    const { client, notifications } = createClient();
+    const { thread } = await client.request<{ thread: { id: string } }>("thread/start", { cwd: "/workspace" });
+    const { turn } = await client.request<{ turn: { id: string } }>("turn/start", { threadId: thread.id, input: [{ type: "text", text: "go" }] });
+    await ready.promise;
+    await client.request("turn/steer", { threadId: thread.id, expectedTurnId: turn.id, input: [{ type: "text", text: "queued" }] });
+    await client.request("turn/interrupt", { threadId: thread.id, turnId: turn.id });
+    await drained.promise;
+    expect(notifications.at(-1)).toMatchObject({ method: "turn/completed", params: { turn: { status: "interrupted" } } });
+  });
 });
 
 describe("Claude Code runtime thread state", () => {
+  it("does not launch a pending request after the runtime is closed", async () => {
+    const { client } = createClient();
+    const { thread } = await client.request<{ thread: { id: string } }>("thread/start", { cwd: "/workspace" });
+    const pending = client.request("turn/start", { threadId: thread.id, input: [{ type: "text", text: "go" }] });
+    client.close();
+    await expect(pending).rejects.toThrow("已关闭");
+    expect(sdk.options).toEqual([]);
+  });
+
+  it("does not replace a new turn with a concurrently requested compaction", async () => {
+    const ready = gate(); const reply = gate();
+    sdk.script = async function* (session) {
+      expect(textOf(await session.nextPrompt())).toBe("go");
+      yield state("running"); ready.resolve(); await reply.promise;
+      yield result(); yield state("idle");
+    };
+    const { client, notifications } = createClient();
+    const { thread } = await client.request<{ thread: { id: string } }>("thread/start", { cwd: "/workspace" });
+    sdk.sessions.add(thread.id);
+    const [compact, start] = await Promise.allSettled([
+      client.request("thread/compact/start", { threadId: thread.id }),
+      client.request("turn/start", { threadId: thread.id, input: [{ type: "text", text: "go" }] }),
+    ]);
+    expect(compact).toMatchObject({ status: "rejected", reason: { errorCode: "active_turn_busy" } });
+    expect(start.status).toBe("fulfilled");
+    await ready.promise;
+    expect(sdk.options).toHaveLength(1);
+    reply.resolve();
+    await waitFor(() => notifications.find((event) => event.method === "turn/completed"), "turn completion");
+  });
+
+  it("stops a silent CLI after completion from the legacy result timer", async () => {
+    const ready = gate(); const sendResult = gate(); const inputClosed = gate();
+    sdk.script = async function* (session) {
+      await session.nextPrompt(); ready.resolve(); await sendResult.promise;
+      yield result();
+      expect(await session.nextPrompt()).toBeUndefined(); inputClosed.resolve();
+      // No more stdout frames arrive while the CLI ignores EOF.
+      await session.aborted;
+    };
+    const { client, notifications } = createClient();
+    const { thread } = await client.request<{ thread: { id: string } }>("thread/start", { cwd: "/workspace" });
+    await client.request("turn/start", { threadId: thread.id, input: [{ type: "text", text: "go" }] });
+    await ready.promise; vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    sendResult.resolve(); await vi.advanceTimersByTimeAsync(1000); await inputClosed.promise;
+    expect(notifications.at(-1)).toMatchObject({ method: "turn/completed", params: { turn: { status: "completed" } } });
+    expect(sdk.options[0]!.abortController.signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(sdk.options[0]!.abortController.signal.aborted).toBe(true);
+  });
+
+  it("keeps a stuck process locked across repeated start/delete timeouts", async () => {
+    const ready = gate(); const sendResult = gate(); const idle = gate(); const release = gate(); const exited = gate();
+    sdk.script = async function* (session) {
+      await session.nextPrompt(); ready.resolve(); await sendResult.promise;
+      yield state("running"); yield result(); yield state("idle"); idle.resolve();
+      // Simulate a stuck SDK/CLI that also ignores abort until released.
+      await release.promise; exited.resolve();
+    };
+    const { client, notifications } = createClient();
+    const { thread } = await client.request<{ thread: { id: string } }>("thread/start", { cwd: "/workspace" });
+    await client.request("turn/start", { threadId: thread.id, input: [{ type: "text", text: "go" }] });
+    await ready.promise; sdk.sessions.add(thread.id);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    sendResult.resolve(); await idle.promise;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { turn } = await client.request<{ turn: { id: string } }>("turn/start", { threadId: thread.id, input: [{ type: "text", text: "next" }] });
+      // runTurn is launched with a real setImmediate before its wait timer arms.
+      await new Promise((resolve) => setImmediate(resolve));
+      await vi.advanceTimersByTimeAsync(15_001);
+      const completed = notifications.find((event: any) => event.method === "turn/completed" && event.params.turn.id === turn.id) as any;
+      expect(completed.params.turn).toMatchObject({ status: "failed", error: { claudeErrorType: "active_turn_busy" } });
+      expect(sdk.options).toHaveLength(1);
+    }
+    const deletion = expect(client.request("thread/delete", { threadId: thread.id })).rejects.toMatchObject({ errorCode: "active_turn_busy" });
+    await expect(client.request("turn/start", { threadId: thread.id, input: [{ type: "text", text: "during delete" }] })).rejects.toMatchObject({ errorCode: "active_turn_busy" });
+    await expect(client.request("thread/compact/start", { threadId: thread.id })).rejects.toMatchObject({ errorCode: "active_turn_busy" });
+    await vi.advanceTimersByTimeAsync(15_001); await deletion;
+    expect(sdk.deleted).toEqual([]);
+    await expect(client.request("thread/resume", { threadId: thread.id })).resolves.toMatchObject({ thread: { id: thread.id } });
+    release.resolve(); await exited.promise; await vi.advanceTimersByTimeAsync(0);
+    await client.request("thread/delete", { threadId: thread.id });
+    expect(sdk.deleted).toEqual([thread.id]);
+  });
+
+  it("aborts completed processes still draining when the client closes", async () => {
+    const idle = gate();
+    sdk.script = async function* (session) {
+      await session.nextPrompt(); yield state("running"); yield result(); yield state("idle");
+      idle.resolve(); await session.aborted;
+    };
+    const { client } = createClient();
+    const { thread } = await client.request<{ thread: { id: string } }>("thread/start", { cwd: "/workspace" });
+    await client.request("turn/start", { threadId: thread.id, input: [{ type: "text", text: "go" }] });
+    await idle.promise;
+    expect(sdk.options[0]!.abortController.signal.aborted).toBe(false);
+    client.close();
+    expect(sdk.options[0]!.abortController.signal.aborted).toBe(true);
+    await expect(client.request("turn/start", { threadId: thread.id, input: [{ type: "text", text: "after close" }] })).rejects.toThrow("已关闭");
+  });
+
+  it("keeps a resumed turn alive beyond the old kill deadline after an orphaned empty result", async () => {
+    const emptySeen = gate(); const reply = gate();
+    sdk.script = async function* (session) {
+      await session.nextPrompt();
+      yield { type: "system", subtype: "task_notification", task_id: "orphan", status: "stopped", summary: "stopped" };
+      yield state("running");
+      yield result({ result: "", modelUsage: {} });
+      emptySeen.resolve();
+      await reply.promise;
+      yield { type: "assistant", parent_tool_use_id: null, message: { id: "actual", content: [{ type: "text", text: "PONG" }] } };
+      yield result({ result: "PONG" });
+      yield state("idle");
+      expect(await session.nextPrompt()).toBeUndefined();
+    };
+    const { client, notifications, dataDirectory } = createClient();
+    const { thread } = await client.request<{ thread: { id: string } }>("thread/start", { cwd: "/workspace" });
+    sdk.sessions.add(thread.id);
+    await client.request("turn/start", { threadId: thread.id, input: [{ type: "text", text: "PONG" }] });
+    await emptySeen.promise;
+    await new Promise((resolve) => setTimeout(resolve, 3100));
+    expect(notifications.some((entry) => entry.method === "turn/completed")).toBe(false);
+    expect(sdk.options[0]!.abortController.signal.aborted).toBe(false);
+    reply.resolve();
+    const completed = await waitFor(() => notifications.find((entry) => entry.method === "turn/completed") as any, "real answer");
+    expect(completed.params.turn.status).toBe("completed");
+    expect(notifications).toContainEqual(expect.objectContaining({ method: "item/completed", params: expect.objectContaining({ item: expect.objectContaining({ text: "PONG" }) }) }));
+    const log = readFileSync(path.join(dataDirectory, "claude-runtime.jsonl"), "utf8");
+    expect(log).toContain('"empty":true');
+    expect(log).toContain('"event":"idle"');
+    expect(log).not.toContain("PONG");
+  }, 10_000);
+
+  it("consumes a late steer even when the preceding result reports no queued input", async () => {
+    const firstReady = gate(); const sendResult = gate(); const secondReady = gate(); const reply = gate();
+    sdk.script = async function* (session) {
+      const first = await session.nextPrompt();
+      yield state("running");
+      firstReady.resolve();
+      await sendResult.promise;
+      yield result({ result: "FIRST", user_message_uuid: first!.uuid });
+      // An idle already in transit must not lose an accepted, attributed steer.
+      yield state("idle");
+      const second = await session.nextPrompt();
+      expect(textOf(second)).toBe("second");
+      yield state("requires_action");
+      secondReady.resolve();
+      await reply.promise;
+      yield state("running");
+      yield result({ result: "SECOND", user_message_uuids: [first!.uuid, second!.uuid] });
+      yield state("idle");
+    };
+    const { client, notifications } = createClient();
+    const { thread } = await client.request<{ thread: { id: string } }>("thread/start", { cwd: "/workspace" });
+    const { turn } = await client.request<{ turn: { id: string } }>("turn/start", { threadId: thread.id, input: [{ type: "text", text: "first" }] });
+    await firstReady.promise;
+    await client.request("turn/steer", { threadId: thread.id, expectedTurnId: turn.id, input: [{ type: "text", text: "second" }] });
+    sendResult.resolve();
+    await secondReady.promise;
+    expect(notifications.some((entry) => entry.method === "turn/completed")).toBe(false);
+    reply.resolve();
+    const completed = await waitFor(() => notifications.find((entry) => entry.method === "turn/completed") as any, "second reply");
+    expect(completed.params.turn.status).toBe("completed");
+    expect(notifications.filter((entry) => entry.method === "turn/completed")).toHaveLength(1);
+  });
+
+  it("retains five-minute background work and delivers its follow-up after the task set clears", async () => {
+    const ready = gate(); const startBackground = gate(); const idle = gate(); const finishTask = gate(); const followup = gate(); const reply = gate();
+    sdk.script = async function* (session) {
+      await session.nextPrompt();
+      yield state("running");
+      ready.resolve();
+      await startBackground.promise;
+      const tasks = [{ task_id: "job", task_type: "local_bash", description: "render" }];
+      yield { type: "system", subtype: "background_tasks_changed", tasks };
+      yield { type: "system", subtype: "task_started", ...tasks[0] };
+      yield { type: "system", subtype: "task_progress", ...tasks[0], summary: "rendering" };
+      yield result({ result: "STARTED" });
+      yield state("idle");
+      idle.resolve();
+      await finishTask.promise;
+      yield { type: "system", subtype: "background_tasks_changed", tasks: [] };
+      yield { type: "system", subtype: "task_notification", task_id: "job", status: "completed", summary: "rendered" };
+      yield state("running");
+      followup.resolve();
+      await reply.promise;
+      yield { type: "assistant", parent_tool_use_id: null, message: { id: "background-reply", content: [{ type: "text", text: "RENDERED" }] } };
+      yield result({ result: "RENDERED" });
+      yield state("idle");
+    };
+    const { client, notifications } = createClient();
+    const { thread } = await client.request<{ thread: { id: string } }>("thread/start", { cwd: "/workspace" });
+    await client.request("turn/start", { threadId: thread.id, input: [{ type: "text", text: "render" }] });
+    await ready.promise;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    startBackground.resolve(); await idle.promise;
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(sdk.options[0]!.abortController.signal.aborted).toBe(false);
+    expect(notifications.some((entry) => entry.method === "turn/completed")).toBe(false);
+    expect(notifications).toContainEqual(expect.objectContaining({ method: "turn/backgroundTasks/updated", params: expect.objectContaining({ count: 1, description: "rendering" }) }));
+    finishTask.resolve(); await followup.promise;
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(notifications.some((entry) => entry.method === "turn/completed")).toBe(false);
+    reply.resolve(); await vi.advanceTimersByTimeAsync(0);
+    expect(notifications).toContainEqual(expect.objectContaining({ method: "item/completed", params: expect.objectContaining({ item: expect.objectContaining({ text: "RENDERED" }) }) }));
+    expect(notifications.at(-1)).toMatchObject({ method: "turn/completed", params: { turn: { status: "completed" } } });
+  });
+
+  it("fails and stops background work at its time limit", async () => {
+    const ready = gate(); const startBackground = gate(); const idle = gate();
+    sdk.script = async function* (session) {
+      await session.nextPrompt(); yield state("running"); ready.resolve();
+      await startBackground.promise;
+      yield { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "stuck", description: "stuck", task_type: "local_bash" }] };
+      yield result(); yield state("idle"); idle.resolve();
+      await session.aborted;
+    };
+    const { client, notifications } = createClient();
+    const { thread } = await client.request<{ thread: { id: string } }>("thread/start", { cwd: "/workspace" });
+    await client.request("turn/start", { threadId: thread.id, input: [{ type: "text", text: "go" }] });
+    await ready.promise; vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    startBackground.resolve(); await idle.promise;
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    expect(sdk.options[0]!.abortController.signal.aborted).toBe(true);
+    expect(notifications.at(-1)).toMatchObject({ method: "turn/completed", params: { turn: { status: "failed", error: { message: expect.stringContaining("30 分钟") } } } });
+  });
+
+  it.each([false, true])("finishes manual compaction through idle (failure=%s)", async (failed) => {
+    sdk.script = async function* (session) {
+      expect(textOf(await session.nextPrompt())).toBe("/compact");
+      yield state("running");
+      yield { type: "system", subtype: "status", status: null, ...(failed ? { compact_result: "failed", compact_error: "compact failed" } : {}) };
+      yield result({ result: "" }); yield state("idle");
+    };
+    const { client, notifications } = createClient();
+    const { thread } = await client.request<{ thread: { id: string } }>("thread/start", { cwd: "/workspace" });
+    sdk.sessions.add(thread.id);
+    await client.request("thread/compact/start", { threadId: thread.id });
+    const completed = await waitFor(() => notifications.find((entry) => entry.method === "turn/completed") as any, "compaction");
+    expect(completed.params.turn.status).toBe(failed ? "failed" : "completed");
+    if (failed) expect(completed.params.turn.error.message).toBe("compact failed");
+  });
+
+  it("reports unexpected process exit after a result without idle", async () => {
+    sdk.script = async function* (session) {
+      await session.nextPrompt(); yield state("running"); yield result();
+      throw new Error("Claude Code process exited with code 137");
+    };
+    const { client, notifications } = createClient();
+    const { thread } = await client.request<{ thread: { id: string } }>("thread/start", { cwd: "/workspace" });
+    await client.request("turn/start", { threadId: thread.id, input: [{ type: "text", text: "go" }] });
+    const completed = await waitFor(() => notifications.find((entry) => entry.method === "turn/completed") as any, "unexpected exit");
+    expect(completed.params.turn).toMatchObject({ status: "failed", error: { message: expect.stringContaining("137") } });
+  });
+
+  it("reports quota errors at idle even while a background task is still present", async () => {
+    sdk.script = async function* (session) {
+      await session.nextPrompt(); yield state("running");
+      yield { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "job", description: "job", task_type: "local_bash" }] };
+      yield result({ is_error: true, result: "Usage limit reached" });
+      // Empty resume bookkeeping must not erase the failure.
+      yield result({ result: "" }); yield state("idle");
+      expect(await session.nextPrompt()).toBeUndefined();
+    };
+    const { client, notifications } = createClient();
+    const { thread } = await client.request<{ thread: { id: string } }>("thread/start", { cwd: "/workspace" });
+    await client.request("turn/start", { threadId: thread.id, input: [{ type: "text", text: "go" }] });
+    const completed = await waitFor(() => notifications.find((entry) => entry.method === "turn/completed") as any, "quota failure");
+    expect(completed.params.turn).toMatchObject({ status: "failed", error: { message: "Usage limit reached" } });
+  });
+
+  it("finishes legacy background work after the last task notification without state events", async () => {
+    const ready = gate(); const start = gate(); const idle = gate(); const finish = gate(); const drained = gate();
+    sdk.script = async function* (session) {
+      await session.nextPrompt(); ready.resolve(); await start.promise;
+      yield { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "job", description: "job", task_type: "local_bash" }] };
+      yield result(); idle.resolve(); await finish.promise;
+      yield { type: "system", subtype: "background_tasks_changed", tasks: [] };
+      yield { type: "system", subtype: "task_notification", task_id: "job", status: "completed" };
+      drained.resolve();
+      expect(await session.nextPrompt()).toBeUndefined();
+    };
+    const { client, notifications } = createClient();
+    const { thread } = await client.request<{ thread: { id: string } }>("thread/start", { cwd: "/workspace" });
+    await client.request("turn/start", { threadId: thread.id, input: [{ type: "text", text: "go" }] });
+    await ready.promise; vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    start.resolve(); await idle.promise; await vi.advanceTimersByTimeAsync(4000);
+    expect(notifications.some((entry) => entry.method === "turn/completed")).toBe(false);
+    finish.resolve(); await drained.promise; await vi.advanceTimersByTimeAsync(3001);
+    expect(notifications.at(-1)).toMatchObject({ method: "turn/completed", params: { turn: { status: "completed" } } });
+  });
+
+  it("falls back for a legacy CLI that waits for stdin to close and emits no state", async () => {
+    sdk.script = async function* (session) {
+      await session.nextPrompt(); yield result();
+      expect(await session.nextPrompt()).toBeUndefined();
+    };
+    const { client, notifications } = createClient();
+    const { thread } = await client.request<{ thread: { id: string } }>("thread/start", { cwd: "/workspace" });
+    await client.request("turn/start", { threadId: thread.id, input: [{ type: "text", text: "go" }] });
+    const completed = await waitFor(() => notifications.find((entry) => entry.method === "turn/completed") as any, "legacy completion");
+    expect(completed.params.turn.status).toBe("completed");
+  });
+
   it("keeps the thread model, refuses lost transcripts and drops recovered errors", async () => {
     let turns = 0;
     sdk.script = async function* (session) {
@@ -276,8 +619,10 @@ describe("Claude Code runtime thread state", () => {
         yield { type: "assistant", parent_tool_use_id: null, error: "max_output_tokens", message: { id: "m2", content: [{ type: "text", text: "cut" }] } };
         yield { type: "assistant", parent_tool_use_id: null, message: { id: "m3", content: [{ type: "text", text: "recovered" }] } };
         yield result({ is_error: true, result: "Something else failed" });
+        yield state("idle");
       } else {
         yield result();
+        yield state("idle");
       }
       await session.nextPrompt();
     };

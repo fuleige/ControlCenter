@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
-import { accessSync, constants, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, constants, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { isRecord, type RunErrorCode } from "@controller-center/protocol";
 import type {
@@ -12,6 +12,7 @@ import type {
   Query,
   SDKMessage,
   SDKResultMessage,
+  SDKBackgroundTasksChangedMessage,
   SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import {
@@ -50,6 +51,9 @@ const MAX_INLINE_IMAGE_BYTES = 3_500_000;
 const INTERRUPT_GRACE_MS = 15_000;
 // How long a finished turn's CLI may keep running before it is stopped.
 const PROCESS_EXIT_GRACE_MS = 3_000;
+const LEGACY_RESULT_GRACE_MS = 1_000;
+// Keep finite background work alive without leaving a process running forever.
+const BACKGROUND_WAIT_LIMIT_MS = 30 * 60_000;
 // Upper bound for waiting on a previous process or an interrupt request, so a
 // stuck SDK call cannot block the thread forever.
 const PROCESS_WAIT_LIMIT_MS = 15_000;
@@ -329,6 +333,7 @@ class MessageQueue implements AsyncIterable<SDKUserMessage> {
 
   close(): void {
     this.closed = true;
+    this.items.length = 0;
     const waiting = this.waiting;
     this.waiting = null;
     waiting?.({ value: undefined, done: true });
@@ -415,6 +420,17 @@ interface ActiveTurn {
   completed: boolean;
   interruptRequested: boolean;
   interruptTimer: NodeJS.Timeout | null;
+  processExitTimer: NodeJS.Timeout | null;
+  processExited: boolean;
+  lastResult?: SDKResultMessage;
+  hasResult: boolean;
+  resultAttribution: boolean;
+  pendingInputs: Set<string>;
+  sessionState: "idle" | "running" | "requires_action" | null;
+  legacyResultTimer: NodeJS.Timeout | null;
+  backgroundSettleTimer: NodeJS.Timeout | null;
+  backgroundWaitTimer: NodeJS.Timeout | null;
+  backgroundTasks: Map<string, SDKBackgroundTasksChangedMessage["tasks"][number]>;
   lastError?: TurnError;
   mainModel?: string;
   stderrTail: string;
@@ -446,9 +462,12 @@ export class ClaudeCodeClient extends EventEmitter implements RuntimeClient {
   private executablePath: string | null = null;
   private readonly threads: ClaudeThreadStore;
   private readonly activeTurns = new Map<string, ActiveTurn>();
+  // Completed turns may still own a CLI process while it drains stdout/exits.
+  private readonly liveTurns = new Set<ActiveTurn>();
   private readonly pendingInteractions = new Map<string, PendingInteraction>();
   private readonly sessionApprovals = new Map<string, Set<string>>();
   private readonly processExits = new Map<string, Promise<void>>();
+  private readonly deletingThreads = new Set<string>();
   private closed = false;
 
   constructor(
@@ -475,7 +494,9 @@ export class ClaudeCodeClient extends EventEmitter implements RuntimeClient {
   }
 
   async request<T = unknown>(method: string, params: unknown, timeoutMs = 30_000): Promise<T> {
+    if (this.closed) throw new Error("Claude Code 运行时已关闭");
     await this.start();
+    if (this.closed) throw new Error("Claude Code 运行时已关闭");
     const input = isRecord(params) ? params : {};
     switch (method) {
       case "thread/unsubscribe":
@@ -518,9 +539,12 @@ export class ClaudeCodeClient extends EventEmitter implements RuntimeClient {
 
   close(): void {
     this.closed = true;
-    for (const turn of this.activeTurns.values()) {
+    for (const turn of this.liveTurns) {
       turn.input.close();
+      if (turn.processExitTimer) clearTimeout(turn.processExitTimer);
+      turn.processExitTimer = null;
       turn.abortController.abort();
+      this.completeTurn(turn, "interrupted");
     }
     for (const id of [...this.pendingInteractions.keys()]) this.respond(id, null);
   }
@@ -584,21 +608,30 @@ export class ClaudeCodeClient extends EventEmitter implements RuntimeClient {
 
   private async deleteThread(input: Record<string, unknown>): Promise<Record<string, never>> {
     const threadId = this.requireThreadId(input);
-    const active = this.activeTurns.get(threadId);
-    if (active) {
-      active.interruptRequested = true;
-      active.input.close();
-      active.abortController.abort();
+    if (this.deletingThreads.has(threadId)) throw this.busyError("当前会话正在删除，请稍后重试");
+    this.deletingThreads.add(threadId);
+    try {
+      const active = this.activeTurns.get(threadId);
+      if (active) {
+        active.interruptRequested = true;
+        active.input.close();
+        active.abortController.abort();
+      }
+      // An exiting CLI still appends session metadata; delete after it is gone.
+      const pendingExit = this.processExits.get(threadId);
+      if (pendingExit && !await withinLimit(pendingExit.then(() => true), false)) {
+        throw this.busyError("Claude Code 进程仍未退出，暂时不能删除会话；请稍后重试");
+      }
+      const record = this.threads.get(threadId);
+      if (record && await this.sessionExists(threadId, record.cwd)) {
+        await this.sdk!.deleteSession(threadId, { dir: record.cwd });
+      }
+      this.threads.delete(threadId);
+      this.sessionApprovals.delete(threadId);
+      return {};
+    } finally {
+      this.deletingThreads.delete(threadId);
     }
-    // An exiting CLI still appends session metadata; delete after it is gone.
-    await withinLimit(this.processExits.get(threadId), undefined);
-    const record = this.threads.get(threadId);
-    if (record && await this.sessionExists(threadId, record.cwd)) {
-      await this.sdk!.deleteSession(threadId, { dir: record.cwd });
-    }
-    this.threads.delete(threadId);
-    this.sessionApprovals.delete(threadId);
-    return {};
   }
 
   private busyError(message: string): Error {
@@ -607,11 +640,14 @@ export class ClaudeCodeClient extends EventEmitter implements RuntimeClient {
 
   private async startTurn(input: Record<string, unknown>): Promise<{ turn: { id: string; status: string } }> {
     const threadId = this.requireThreadId(input);
+    if (this.deletingThreads.has(threadId)) throw this.busyError("当前会话正在删除，无法启动新任务");
     if (this.activeTurns.has(threadId)) throw this.busyError("当前会话已有任务在执行，请等待完成或先中止");
     const record = this.threadRecord(threadId);
     const content = this.userContent(input.input);
     const turn = this.createTurn(threadId, "turn");
-    turn.input.push(this.userMessage(content));
+    const prompt = this.userMessage(content);
+    turn.pendingInputs.add(prompt.uuid!);
+    turn.input.push(prompt);
     // As on a Codex thread, an explicit model also applies to later turns that omit one.
     if (typeof input.model === "string" && input.model && input.model !== record.model) {
       record.model = input.model;
@@ -630,9 +666,14 @@ export class ClaudeCodeClient extends EventEmitter implements RuntimeClient {
 
   private async startCompaction(input: Record<string, unknown>): Promise<Record<string, never>> {
     const threadId = this.requireThreadId(input);
+    if (this.deletingThreads.has(threadId)) throw this.busyError("当前会话正在删除，无法压缩上下文");
     if (this.activeTurns.has(threadId)) throw this.busyError("当前会话已有任务在执行，暂时不能压缩上下文");
     const record = this.threadRecord(threadId);
     if (!await this.sessionExists(threadId, record.cwd)) throw new Error("当前会话还没有可压缩的上下文");
+    // Session lookup yields; a turn or deletion may have started meanwhile.
+    if (this.activeTurns.has(threadId) || this.deletingThreads.has(threadId)) {
+      throw this.busyError("当前会话正在执行其他操作，暂时不能压缩上下文");
+    }
     const turn = this.createTurn(threadId, "compact");
     turn.input.push(this.userMessage([{ type: "text", text: "/compact" }]));
     this.launchTurn(turn, record, {});
@@ -642,13 +683,19 @@ export class ClaudeCodeClient extends EventEmitter implements RuntimeClient {
   private async steerTurn(input: Record<string, unknown>): Promise<Record<string, never>> {
     const threadId = this.requireThreadId(input);
     const turn = this.activeTurns.get(threadId);
-    if (!turn || turn.kind !== "turn" || turn.completed || turn.turnId !== input.expectedTurnId) {
+    if (!turn || turn.kind !== "turn" || turn.completed || turn.interruptRequested || turn.turnId !== input.expectedTurnId) {
       throw this.busyError("当前任务已结束或正在进行其他操作，无法追加指令");
     }
     // Claude Code folds queued messages into the running turn between tool rounds.
-    if (!turn.input.push(this.userMessage(this.userContent(input.input)))) {
+    const prompt = this.userMessage(this.userContent(input.input));
+    if (!turn.input.push(prompt)) {
       throw this.busyError("当前任务正在结束，无法追加指令");
     }
+    turn.pendingInputs.add(prompt.uuid!);
+    this.clearCompletionTimers(turn);
+    // An idle emitted for the previous input cannot complete a newly queued one.
+    delete turn.lastResult;
+    turn.hasResult = false;
     return {};
   }
 
@@ -678,6 +725,16 @@ export class ClaudeCodeClient extends EventEmitter implements RuntimeClient {
       completed: false,
       interruptRequested: false,
       interruptTimer: null,
+      processExitTimer: null,
+      processExited: false,
+      hasResult: false,
+      resultAttribution: false,
+      pendingInputs: new Set(),
+      sessionState: null,
+      legacyResultTimer: null,
+      backgroundSettleTimer: null,
+      backgroundWaitTimer: null,
+      backgroundTasks: new Map(),
       stderrTail: "",
       callInputTokens: 0,
       turnTokens: 0,
@@ -688,6 +745,7 @@ export class ClaudeCodeClient extends EventEmitter implements RuntimeClient {
       toolTypes: new Map(),
     };
     this.activeTurns.set(threadId, turn);
+    this.liveTurns.add(turn);
     return turn;
   }
 
@@ -697,6 +755,17 @@ export class ClaudeCodeClient extends EventEmitter implements RuntimeClient {
       this.notification("turn/started", { threadId: turn.threadId, turn: { id: turn.turnId } });
       void this.runTurn(turn, record, turnOptions);
     });
+  }
+
+  private lifecycle(turn: ActiveTurn, event: string, details: Record<string, unknown> = {}): void {
+    // No prompt, tool arguments or model response text is written to this log.
+    try {
+      const logPath = path.join(this.dataDirectory, "claude-runtime.jsonl");
+      if (existsSync(logPath) && statSync(logPath).size >= 5 * 1024 * 1024) renameSync(logPath, `${logPath}.1`);
+      appendFileSync(logPath, `${JSON.stringify({ time: new Date().toISOString(), threadId: turn.threadId, turnId: turn.turnId, event, ...details })}\n`, { mode: 0o600 });
+    } catch (error) {
+      this.emit("stderr", `[agent] unable to write Claude lifecycle log: ${String(error)}\n`);
+    }
   }
 
   private userContent(value: unknown): UserContentBlock[] {
@@ -738,10 +807,16 @@ export class ClaudeCodeClient extends EventEmitter implements RuntimeClient {
     const previousExit = this.processExits.get(turn.threadId);
     let markExited!: () => void;
     const exited = new Promise<void>((resolve) => { markExited = resolve; });
-    this.processExits.set(turn.threadId, exited);
-    let exitTimer: NodeJS.Timeout | null = null;
+    // Keep the previous owner in the chain even if this turn times out before
+    // starting. A failed waiter must never release a still-running process.
+    const drained = previousExit ? previousExit.then(() => exited) : exited;
+    this.processExits.set(turn.threadId, drained);
+    let processFailed = false;
     try {
-      await withinLimit(previousExit, undefined);
+      if (previousExit && !await withinLimit(previousExit.then(() => true), false)) {
+        turn.lastError = { message: "上一轮 Claude Code 进程仍未退出，为保护会话未启动新任务；请稍后重试", claudeErrorType: "active_turn_busy" };
+        return;
+      }
       const exists = await this.sessionExists(turn.threadId, record.cwd);
       // Interrupted or deleted before the process started; finally reports it.
       if (turn.completed || turn.interruptRequested) return;
@@ -760,8 +835,11 @@ export class ClaudeCodeClient extends EventEmitter implements RuntimeClient {
         additionalDirectories: [path.join(this.dataDirectory, "attachments")],
         permissionMode: this.yolo ? "bypassPermissions" : "acceptEdits",
         ...(this.yolo ? { allowDangerouslySkipPermissions: true } : {}),
-        // `env` replaces the child environment, so pass it only when adding to it.
-        ...(needsSandboxDeclaration(this.yolo) ? { env: { ...process.env, IS_SANDBOX: "1" } } : {}),
+        env: {
+          ...process.env,
+          CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
+          ...(needsSandboxDeclaration(this.yolo) ? { IS_SANDBOX: "1" } : {}),
+        },
         canUseTool: (toolName, toolInput, context) => this.canUseTool(turn, toolName, toolInput, context),
         onElicitation: (request, context) => this.elicit(turn, request, context.signal),
         stderr: (data) => {
@@ -771,18 +849,13 @@ export class ClaudeCodeClient extends EventEmitter implements RuntimeClient {
         ...turnOptions,
       };
       const query = this.sdk!.query({ prompt: turn.input, options });
+      this.lifecycle(turn, "start", { resume: exists, kind: turn.kind });
       turn.query = query;
       for await (const message of query) {
         this.handleMessage(turn, record, message);
-        // Once the turn is reported its input is closed, so an idle CLI exits on
-        // its own; keep draining until it does. Stop it if it lingers on
-        // background work or messages queued before an interrupt, which must
-        // not leak into the thread's next turn.
-        if (turn.completed && !exitTimer) {
-          exitTimer = setTimeout(() => turn.abortController.abort(), turn.interruptRequested ? 0 : PROCESS_EXIT_GRACE_MS);
-        }
       }
     } catch (error) {
+      processFailed = true;
       const message = error instanceof Error ? error.message : String(error);
       const stderr = turn.stderrTail.trim();
       turn.lastError ??= {
@@ -790,15 +863,23 @@ export class ClaudeCodeClient extends EventEmitter implements RuntimeClient {
         ...(/ENOENT|EACCES|spawn/i.test(message) ? { claudeErrorType: "spawn_failed" } : {}),
       };
     } finally {
-      if (exitTimer) clearTimeout(exitTimer);
+      turn.processExited = true;
+      if (turn.processExitTimer) clearTimeout(turn.processExitTimer);
+      turn.processExitTimer = null;
       turn.query?.close();
+      // Older CLIs may finish without ever emitting session state events.
+      if (!processFailed && !turn.completed && turn.sessionState === null && turn.hasResult) this.finishResult(turn);
       if (!turn.completed) {
         this.completeTurn(turn, turn.interruptRequested ? "interrupted" : "failed", turn.interruptRequested ? undefined : turn.lastError ?? {
           message: ["Claude Code 进程意外结束", turn.stderrTail.trim()].filter(Boolean).join("："),
         });
       }
+      this.lifecycle(turn, "exit", { aborted: turn.abortController.signal.aborted });
+      this.liveTurns.delete(turn);
       markExited();
-      if (this.processExits.get(turn.threadId) === exited) this.processExits.delete(turn.threadId);
+      void drained.then(() => {
+        if (this.processExits.get(turn.threadId) === drained) this.processExits.delete(turn.threadId);
+      });
     }
   }
 
@@ -806,7 +887,29 @@ export class ClaudeCodeClient extends EventEmitter implements RuntimeClient {
     if (turn.completed) return;
     const { threadId, turnId } = turn;
     if (message.type === "system") {
-      if (message.subtype === "init") {
+      if (message.subtype === "session_state_changed") {
+        this.clearCompletionTimers(turn);
+        turn.sessionState = message.state;
+        this.lifecycle(turn, message.state, { backgroundTasks: turn.backgroundTasks.size });
+        if (message.state === "idle") this.finishWhenIdle(turn);
+      } else if (message.subtype === "background_tasks_changed") {
+        this.updateBackgroundTasks(turn, message.tasks);
+      } else if (message.subtype === "task_started" || message.subtype === "task_progress") {
+        if (("ambient" in message && message.ambient) || ("skip_transcript" in message && message.skip_transcript)) return;
+        this.notification("item/started", { threadId, turnId, item: {
+          type: "dynamicToolCall", id: `task:${message.task_id}`, name: message.description,
+        } });
+        if (turn.backgroundTasks.has(message.task_id)) this.notifyBackgroundTasks(turn, "summary" in message ? message.summary : undefined);
+      } else if (message.subtype === "task_notification") {
+        if (message.ambient || message.skip_transcript) return;
+        // A completion notification may wake the model. Keep consuming its
+        // follow-up instead of closing stdin on the earlier foreground result.
+        this.clearCompletionTimers(turn);
+        this.notification("item/completed", { threadId, turnId, item: {
+          type: "dynamicToolCall", id: `task:${message.task_id}`, status: message.status,
+        } });
+        this.scheduleBackgroundCompletion(turn);
+      } else if (message.subtype === "init") {
         turn.mainModel = message.model;
       } else if (message.subtype === "api_retry") {
         this.notification("error", {
@@ -922,23 +1025,107 @@ export class ClaudeCodeClient extends EventEmitter implements RuntimeClient {
 
   private handleResult(turn: ActiveTurn, record: ClaudeThreadRecord, result: SDKResultMessage): void {
     this.recordUsage(turn, record, result);
+    turn.hasResult = true;
+    const consumed = result.user_message_uuids ?? (result.user_message_uuid ? [result.user_message_uuid] : undefined);
+    if (consumed) {
+      turn.resultAttribution = true;
+      for (const uuid of consumed) turn.pendingInputs.delete(uuid);
+    }
+    this.lifecycle(turn, "result", { subtype: result.subtype, error: result.is_error, empty: result.subtype === "success" && !result.result, queued: result.queued_turn_count ?? 0 });
+    // Resume can emit a successful empty result for an orphaned task before
+    // processing the user's input. It must not overwrite a substantive result.
+    if (result.subtype !== "success" || result.is_error || result.result || turn.kind === "compact") turn.lastResult = result;
+    if (turn.sessionState !== null) return;
+    // Compatibility only: give state events time to arrive before using the
+    // legacy result signal. Modern CLIs never complete through this path.
+    this.clearCompletionTimers(turn);
     if (turn.kind === "turn" && !turn.interruptRequested && (result.queued_turn_count ?? 0) > 0) return;
+    turn.legacyResultTimer = setTimeout(() => {
+      turn.legacyResultTimer = null;
+      this.lifecycle(turn, "legacy_result_fallback");
+      this.emit("stderr", "[agent] Claude Code 未发送会话状态事件，使用旧版轮次结束信号；建议升级 Claude Code\n");
+      this.finishWhenIdle(turn);
+    }, LEGACY_RESULT_GRACE_MS);
+  }
+
+  private clearCompletionTimers(turn: ActiveTurn): void {
+    if (turn.legacyResultTimer) clearTimeout(turn.legacyResultTimer);
+    if (turn.backgroundSettleTimer) clearTimeout(turn.backgroundSettleTimer);
+    turn.legacyResultTimer = null;
+    turn.backgroundSettleTimer = null;
+  }
+
+  private notifyBackgroundTasks(turn: ActiveTurn, summary?: string): void {
+    this.notification("turn/backgroundTasks/updated", {
+      threadId: turn.threadId, turnId: turn.turnId,
+      count: turn.backgroundTasks.size,
+      description: summary || [...turn.backgroundTasks.values()][0]?.description || "",
+    });
+  }
+
+  private updateBackgroundTasks(turn: ActiveTurn, tasks: SDKBackgroundTasksChangedMessage["tasks"]): void {
+    this.clearCompletionTimers(turn);
+    // This event is a full replacement; ambient watchers do not count as work.
+    turn.backgroundTasks = new Map(tasks.filter((task) => !task.ambient).map((task) => [task.task_id, task]));
+    this.notifyBackgroundTasks(turn);
+    if (turn.backgroundTasks.size > 0 && !turn.backgroundWaitTimer) {
+      turn.backgroundWaitTimer = setTimeout(() => {
+        this.lifecycle(turn, "abort", { reason: "background_timeout" });
+        this.completeTurn(turn, "failed", { message: "Claude 后台任务等待已超过 30 分钟，已停止本轮任务；请确认任务状态后重试" });
+        turn.abortController.abort();
+      }, BACKGROUND_WAIT_LIMIT_MS);
+    } else if (turn.backgroundTasks.size === 0) {
+      if (turn.backgroundWaitTimer) clearTimeout(turn.backgroundWaitTimer);
+      turn.backgroundWaitTimer = null;
+      // The empty snapshot can precede the task notification and model wakeup.
+      // A subsequent running/result/idle event takes over this short grace.
+      this.scheduleBackgroundCompletion(turn);
+    }
+  }
+
+  private scheduleBackgroundCompletion(turn: ActiveTurn): void {
+    const idle = turn.sessionState === "idle" || turn.sessionState === null && turn.hasResult;
+    if (!idle || turn.backgroundTasks.size > 0) return;
+    turn.backgroundSettleTimer = setTimeout(() => {
+      turn.backgroundSettleTimer = null;
+      this.finishWhenIdle(turn);
+    }, PROCESS_EXIT_GRACE_MS);
+  }
+
+  private finishWhenIdle(turn: ActiveTurn): void {
+    if (turn.interruptRequested || turn.compactError || turn.lastResult?.is_error
+      || turn.lastResult && turn.lastResult.subtype !== "success") {
+      this.finishResult(turn);
+      return;
+    }
+    if (!turn.interruptRequested && turn.backgroundTasks.size > 0) {
+      this.notifyBackgroundTasks(turn);
+      return;
+    }
+    // A stale idle from the previous input must not consume an accepted steer.
+    if (!turn.interruptRequested && !turn.hasResult && !turn.compactError && turn.kind !== "compact") return;
+    if (!turn.interruptRequested && turn.resultAttribution && turn.pendingInputs.size > 0 && !turn.lastResult?.is_error) return;
+    this.finishResult(turn);
+  }
+
+  private finishResult(turn: ActiveTurn): void {
     if (turn.interruptRequested) {
       this.completeTurn(turn, "interrupted");
       return;
     }
-    const failed = result.subtype !== "success" || result.is_error || turn.compactError !== undefined;
+    const result = turn.lastResult;
+    const failed = result && (result.subtype !== "success" || result.is_error) || turn.compactError !== undefined;
     if (!failed) {
       this.completeTurn(turn, "completed");
       return;
     }
-    const resultText = result.subtype === "success" ? result.result : result.errors.join("；");
+    const resultText = result?.subtype === "success" ? result.result : result?.errors.join("；");
     this.completeTurn(turn, "failed", {
       message: turn.compactError ?? (resultText || turn.lastError?.message || "Claude Code 未返回具体原因"),
       ...(turn.lastError?.claudeErrorType
         ? { claudeErrorType: turn.lastError.claudeErrorType }
-        : result.subtype !== "success" ? { claudeErrorType: result.subtype } : {}),
-      httpStatusCode: (result.subtype === "success" ? result.api_error_status : undefined) ?? turn.lastError?.httpStatusCode ?? null,
+        : result && result.subtype !== "success" ? { claudeErrorType: result.subtype } : {}),
+      httpStatusCode: (result?.subtype === "success" ? result.api_error_status : undefined) ?? turn.lastError?.httpStatusCode ?? null,
     });
   }
 
@@ -995,8 +1182,20 @@ export class ClaudeCodeClient extends EventEmitter implements RuntimeClient {
   private completeTurn(turn: ActiveTurn, status: "completed" | "failed" | "interrupted", error?: TurnError): void {
     if (turn.completed) return;
     turn.completed = true;
+    this.clearCompletionTimers(turn);
+    if (turn.backgroundWaitTimer) clearTimeout(turn.backgroundWaitTimer);
     if (turn.interruptTimer) clearTimeout(turn.interruptTimer);
+    this.lifecycle(turn, "completed", { status });
     turn.input.close();
+    // Completion can come from a timer, with no subsequent stdout frame to
+    // drive the read loop. Always arm the exit deadline here.
+    if (turn.query && !turn.processExited && !turn.abortController.signal.aborted && !this.closed) {
+      turn.processExitTimer = setTimeout(() => {
+        turn.processExitTimer = null;
+        this.lifecycle(turn, "abort", { reason: turn.interruptRequested ? "interrupt" : "process_exit_timeout" });
+        turn.abortController.abort();
+      }, turn.interruptRequested ? 0 : PROCESS_EXIT_GRACE_MS);
+    }
     this.cancelInteractions(turn);
     if (this.activeTurns.get(turn.threadId) === turn) this.activeTurns.delete(turn.threadId);
     if (this.closed) return;
