@@ -1071,6 +1071,83 @@ test("文件路径在成功、内容读取失败和预览过期后仍可展示�
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
+test("对话气泡内预览和下载附件，加载时可复制节点缓存路径，历史附件过期后显示状态", async ({ page }, testInfo) => {
+  await mockControlCenter(page, { idleConversation: true });
+  await mockPathClipboard(page);
+  const runtime = testInfo.project.name.endsWith("mobile") ? "claude" : "codex";
+  await page.route("**/api/nodes", (route) => route.fulfill({ json: { data: [{ ...node, runtime }] } }));
+  const text = "<script>附件内容按纯文本显示</script>\n第二行";
+  const image = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+  const attachment = (id: string, name: string, mediaType: string, size: number, expiresAt: string) => ({
+    id, name, mediaType, size, receivedSize: size, expiresAt, conversationId: conversation.id,
+    messageClientId: "attachment-message-test", status: "consumed", sha256: null, createdAt: now,
+  });
+  const available = new Date(Date.now() + 36.5 * 60 * 60_000).toISOString();
+  const reportName = "较长的附件名称".repeat(8);
+  const report = attachment("report", `${reportName} #测试.md`, "text/markdown", Buffer.byteLength(text), available);
+  const picture = attachment("picture", "图片.png", "image/png", image.length, new Date(Date.now() + 30 * 60_000).toISOString());
+  const expired = attachment("expired", "旧文件.txt", "text/plain", 10, now);
+  const stale = attachment("stale", "刚过期.txt", "text/plain", 10, available);
+  const routePrefix = `/api/conversations/${conversation.id}`;
+  await page.route(new RegExp(`${routePrefix}(?:\\?.*)?$`, "u"), (route) => route.fulfill({ json: {
+    conversation: { ...conversation, latestRunStatus: "completed" }, runs: [], approvals: [],
+    messages: [{ id: "sent-attachments", conversationId: conversation.id, runId: null,
+      role: "user", content: "看看这些附件。", revision: 1, complete: true,
+      attachmentIds: [report.id, picture.id, expired.id, "already-cleaned", stale.id], createdAt: now, updatedAt: now }],
+    messagePage: { hasMore: false, before: null }, attachments: [report, picture, expired, stale],
+  } }));
+  const preview = Promise.withResolvers<void>();
+  await page.route(`**${routePrefix}/attachments/${report.id}/content`, async (route) => {
+    await preview.promise;
+    await route.fulfill({ contentType: "application/octet-stream", body: text });
+  });
+  await page.route(`**${routePrefix}/attachments/${picture.id}/content`, (route) => route.fulfill({ contentType: "application/octet-stream", body: image }));
+  await page.route(`**${routePrefix}/attachments/${stale.id}/content`, (route) => route.fulfill({ status: 410, json: { error: "附件已过期" } }));
+  await page.goto("/");
+  const bubble = page.locator(".timeline-user").filter({ hasText: "看看这些附件。" });
+  await expect(bubble.getByText("附件已过期", { exact: true })).toHaveCount(2);
+  const reportButton = bubble.getByRole("button", { name: report.name, exact: true });
+  await expect(reportButton).toBeVisible();
+  expect(await reportButton.evaluate((button) => button.getBoundingClientRect().right <= button.closest("article")!.getBoundingClientRect().right)).toBe(true);
+  await reportButton.click();
+  const dialog = page.getByRole("dialog", { name: report.name, exact: true });
+  const directory = runtime === "claude" ? "runtimes/claude/attachments" : "attachments";
+  const cachePath = `~/.controller-center-agent/${directory}/report-${reportName} _测试.md`;
+  try {
+    await expect(dialog.getByText("正在读取附件…")).toBeVisible();
+    await expect(dialog.getByText("网页附件 1 天 12 小时后过期", { exact: true })).toHaveAttribute("datetime", available);
+    await expect(dialog.getByRole("textbox", { name: "节点缓存路径" })).toHaveValue(cachePath);
+    await dialog.getByRole("button", { name: "复制路径" }).click();
+    await expect(dialog.getByText("路径已复制", { exact: true })).toBeVisible();
+    expect(await page.evaluate(() => (window as unknown as { pathClipboard: string }).pathClipboard)).toBe(cachePath);
+  } finally {
+    preview.resolve();
+  }
+  await expect(dialog.locator("pre")).toHaveText(text);
+  await expect(dialog.locator("script")).toHaveCount(0);
+  const download = page.waitForEvent("download");
+  await dialog.getByRole("link", { name: "下载" }).click();
+  const saved = await download;
+  expect(saved.suggestedFilename()).toBe(report.name);
+  expect(readFileSync(await saved.path(), "utf8")).toBe(text);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(reportButton).toBeFocused();
+
+  await bubble.getByRole("button", { name: picture.name, exact: true }).click();
+  const pictureDialog = page.getByRole("dialog", { name: picture.name, exact: true });
+  await expect(pictureDialog.getByText("网页附件将在 1 小时内过期", { exact: true })).toBeVisible();
+  const imagePreview = pictureDialog.getByRole("img", { name: picture.name });
+  await expect(imagePreview).toBeVisible();
+  await expect.poll(() => imagePreview.evaluate((element) => (element as HTMLImageElement).naturalWidth)).toBe(1);
+  await pictureDialog.getByRole("button", { name: "关闭附件预览" }).click();
+  await bubble.getByRole("button", { name: stale.name, exact: true }).click();
+  const staleDialog = page.getByRole("dialog", { name: stale.name, exact: true });
+  await expect(staleDialog.getByText("网页附件已过期", { exact: true })).toBeVisible();
+  await expect(staleDialog.getByText("附件已过期", { exact: true })).toBeVisible();
+  await expect(staleDialog.getByRole("link", { name: "下载" })).toHaveCount(0);
+});
+
 test("工作区和父文件的相对路径打开失败时显示完整目标路径", async ({ page }) => {
   const { workspaceFileRequests } = await mockControlCenter(page, { idleConversation: true });
   await mockPathClipboard(page);
@@ -1753,6 +1830,11 @@ test("在不同节点之间切换时恢复各自最后打开的会话", async ({
     title: "节点 A 上次打开的会话",
     latestRunStatus: "completed",
   };
+  const adjacentConversation = {
+    ...firstConversation,
+    id: "node-a-adjacent-conversation",
+    title: "节点 A 的另一个会话",
+  };
   const secondConversation = {
     ...conversation,
     id: "node-b-conversation",
@@ -1797,10 +1879,12 @@ test("在不同节点之间切换时恢复各自最后打开的会话", async ({
       await route.fulfill({ json: { data: [node, secondNode] } });
     } else if (url.pathname === "/api/conversations") {
       const nodeId = url.searchParams.get("nodeId");
-      const data = nodeId === node.id ? [firstConversation] : nodeId === secondNode.id ? [secondConversation] : [];
+      const data = nodeId === node.id ? [firstConversation, adjacentConversation] : nodeId === secondNode.id ? [secondConversation] : [];
       await route.fulfill({ json: { data, total: data.length, nextCursor: null } });
     } else if (url.pathname === `/api/conversations/${firstConversation.id}`) {
       await route.fulfill({ json: detailFor(firstConversation) });
+    } else if (url.pathname === `/api/conversations/${adjacentConversation.id}`) {
+      await route.fulfill({ json: detailFor(adjacentConversation) });
     } else if (url.pathname === `/api/conversations/${secondConversation.id}`) {
       await route.fulfill({ json: detailFor(secondConversation) });
     } else if (url.pathname === "/api/approvals") {
@@ -1826,6 +1910,25 @@ test("在不同节点之间切换时恢复各自最后打开的会话", async ({
 
   await page.goto("/");
   await expect(page.locator(".chat-title strong")).toHaveText(firstConversation.title);
+
+  if (testInfo.project.name === "desktop") {
+    const modifier = (await page.evaluate(() => navigator.platform.includes("Mac"))) ? "Meta" : "Control";
+    const shortcut = (arrow: string) => page.keyboard.press(`${modifier}+Shift+Arrow${arrow}`);
+    await page.locator(".conversation-card.selected").focus();
+    await shortcut("Down");
+    await expect(page.locator(".chat-title strong")).toHaveText(adjacentConversation.title);
+    await page.locator(".composer textarea").focus();
+    await shortcut("Up");
+    await expect(page.locator(".conversation-card.selected")).toContainText(adjacentConversation.title);
+    await page.locator(".conversation-card.selected").focus();
+    await shortcut("Up");
+    await expect(page.locator(".chat-title strong")).toHaveText(firstConversation.title);
+    await shortcut("Right");
+    await expect(page.locator(".node-card.selected")).toContainText(secondNode.name);
+    await expect(page.getByRole("dialog", { name: "快速切换" })).toHaveCount(0);
+    await shortcut("Left");
+    await expect(page.locator(".chat-title strong")).toHaveText(firstConversation.title);
+  }
 
   await switchNode(secondNode.name);
   await expect(page.getByRole("heading", { name: "开始一个新会话" })).toBeVisible();
@@ -2425,7 +2528,21 @@ test('安装包可复制跨设备下载链接和 wget 命令并展示 macOS 实�
   await page.locator('.agent-package-link summary').click();
   await expect(page.getByRole('textbox', { name: '客户端临时下载链接' })).toHaveValue(downloadUrl);
   expect(await page.evaluate(() => (window as unknown as { packageClipboard: string }).packageClipboard)).toBe(downloadUrl);
-  await page.getByRole('button', { name: '复制 wget 命令' }).click();
+  const clearProxy = page.getByRole('checkbox', { name: '清除代理环境变量' });
+  const copyWget = page.getByRole('button', { name: '复制 wget 命令' });
+  await expect(clearProxy).toBeChecked();
+  await copyWget.click();
+  expect(await page.evaluate(() => (window as unknown as { packageClipboard: string }).packageClipboard)).toBe(
+    `env -u http_proxy -u https_proxy -u all_proxy -u no_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u NO_PROXY wget -O '${mac.fileName}' '${downloadUrl}'`,
+  );
+  const copiedWgetNotice = page.getByText('wget 命令已复制', { exact: true });
+  await expect(copiedWgetNotice).toBeVisible();
+  const firstNotice = await copiedWgetNotice.elementHandle();
+  await copyWget.click();
+  await expect.poll(() => firstNotice.evaluate((element) => element.isConnected)).toBe(false);
+  await expect(copiedWgetNotice).toHaveCSS('animation-name', 'agent-package-copy-flash');
+  await clearProxy.uncheck();
+  await copyWget.click();
   expect(await page.evaluate(() => (window as unknown as { packageClipboard: string }).packageClipboard)).toBe(`wget -O '${mac.fileName}' '${downloadUrl}'`);
   expect(requestedTargets).toEqual([mac.target]); expect(downloads).toBe(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
@@ -2611,6 +2728,61 @@ test("删除和撤销作用于整台机器，删除需要输入节点名称并�
   await expect(dialog).toHaveCount(0);
   await expect(nodeList).toHaveCount(0);
   expect(deleteBodies).toEqual([{ confirmName: node.name }, { confirmName: node.name }]);
+});
+
+test("单独移除运行时默认保留历史，并可恢复接入", async ({ page }) => {
+  await mockControlCenter(page);
+  const codex = { ...node, accessMode: "enrolled" };
+  const claude = { ...node, id: "qa-node-claude", runtime: "claude", accessMode: "enrolled", activeRuns: 0 };
+  let removed = false;
+  const choices: boolean[] = [];
+  await page.route("**/api/nodes", async (route) => {
+    await route.fulfill({ json: {
+      data: removed ? [codex] : [codex, claude],
+      removedRuntimes: removed ? [{ ...claude, status: "offline", runtimeRemovedAt: now }] : [],
+    } });
+  });
+  await page.route(`**/api/nodes/${claude.id}/runtime/remove`, async (route) => {
+    expect(route.request().method()).toBe("POST");
+    choices.push(route.request().postDataJSON().keepHistory);
+    removed = true;
+    await route.fulfill({ status: 204 });
+  });
+  await page.route(`**/api/nodes/${claude.id}/runtime/restore`, async (route) => {
+    expect(route.request().method()).toBe("POST");
+    removed = false;
+    await route.fulfill({ status: 204 });
+  });
+
+  await page.goto("/");
+  await page.locator('button[aria-label="设置"]:visible, button[title="设置"]:visible').first().click();
+  await page.getByRole("button", { name: "节点接入", exact: true }).click();
+  const list = page.locator(".enrollment-nodes");
+  await list.getByRole("button", { name: "移除 Claude" }).click();
+  const dialog = page.getByRole("alertdialog", { name: /移除.*Claude/ });
+  const keepHistory = dialog.getByRole("checkbox", { name: "保留会话历史" });
+  await expect(keepHistory).toBeChecked();
+  await expect(keepHistory).toHaveCSS("width", "16px");
+  await expect(keepHistory).toHaveCSS("height", "16px");
+  await expect(dialog.getByRole("button", { name: "取消", exact: true })).toBeFocused();
+  await dialog.getByRole("button", { name: "确认移除" }).click();
+  const restore = list.getByRole("button", { name: "恢复 Claude 接入" });
+  await expect(restore).toBeVisible();
+  await expect(list.getByRole("button", { name: "移除 Codex" })).toBeVisible();
+  await expect(list.locator(".enrollment-node-runtime").filter({ hasText: /^Codex/ })).toContainText("在线");
+  await restore.click();
+  await expect(list.getByRole("status")).toHaveCount(0);
+  await expect(page.getByText("已恢复 Claude 接入，请在节点上启动 Agent。")).toBeVisible();
+
+  await list.getByRole("button", { name: "移除 Claude" }).click();
+  await expect(keepHistory).toBeChecked();
+  await dialog.getByText("保留会话历史", { exact: true }).click();
+  await expect(keepHistory).not.toBeChecked();
+  await expect(dialog.getByText("此运行时在控制中心的会话、消息、任务和附件将永久删除。")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
+  await dialog.getByRole("button", { name: "移除并删除历史" }).click();
+  await expect(restore).toBeVisible();
+  expect(choices).toEqual([true, false]);
 });
 
 test("左侧节点栏标出已撤销接入的节点", async ({ page }, testInfo) => {
@@ -3002,7 +3174,7 @@ test("任务中心可多选或全部清除记录，进行中的任务不可选�
   await expect(tasks.getByRole("textbox", { name: "搜索全局任务" })).toHaveValue("运行中");
 });
 
-test("终端按当前会话或新会话所选的工作空间打开", async ({ page }) => {
+test("终端和节点文件按当前会话或新会话所选的工作空间打开", async ({ page }) => {
   test.skip(test.info().project.name !== "desktop", "标题栏终端按钮只在桌面显示");
   await mockControlCenter(page);
   const project = { ...node.workspaces[0], id: "qa-project", name: "项目 A", path: "/workspace/project-a", isDefault: false };
@@ -3028,6 +3200,8 @@ test("终端按当前会话或新会话所选的工作空间打开", async ({ pa
   await expect(nodeTools).toContainText("终端将在“Controller Center”中打开");
   await nodeTools.getByRole("button", { name: "新开终端" }).click();
   expect((await openedUrls())[1]).toBe(`/nodes/${node.id}/terminal?workspace=qa-workspace`);
+  await nodeTools.getByRole("button", { name: "节点文件" }).click();
+  expect((await openedUrls())[2]).toBe(`/nodes/${node.id}/files?workspace=qa-workspace`);
   await page.screenshot({ path: "test-results/chat-header-desktop.png" });
 
   // A draft follows the workspace picked in the composer.
@@ -3037,7 +3211,9 @@ test("终端按当前会话或新会话所选的工作空间打开", async ({ pa
   await expect(header.locator(".chat-header-workspace")).toHaveText(/项目 A/u);
   await expect(nodeTools).toContainText("终端将在“项目 A”中打开");
   await header.getByRole("button", { name: "终端" }).click();
-  expect((await openedUrls())[2]).toBe(`/nodes/${node.id}/terminal?workspace=qa-project`);
+  expect((await openedUrls())[3]).toBe(`/nodes/${node.id}/terminal?workspace=qa-project`);
+  await nodeTools.getByRole("button", { name: "节点文件" }).click();
+  expect((await openedUrls())[4]).toBe(`/nodes/${node.id}/files?workspace=qa-project`);
 });
 
 test("手机返回手势逐层关闭侧栏、弹窗和浮层，全部关闭后才离开页面", async ({ page }, testInfo) => {

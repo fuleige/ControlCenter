@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import WebSocket from "ws";
@@ -12,6 +12,7 @@ import {
   NODE_FILES_DIRECT_CAPABILITY,
   WORKSPACE_FILE_READ_CAPABILITY,
   FAST_MODE_CAPABILITY,
+  ATTACHMENT_CONTEXT_CAPABILITY,
   QUOTA_READ_CAPABILITY,
   QUOTA_RESET_CAPABILITY,
   isRecord,
@@ -53,6 +54,7 @@ import { agentPackageVersion, requireAgentPackageRuntime } from "./package-runti
 import { MODEL_CACHE_SCHEMA_VERSION, parseCachedModelCatalog, parseModelCatalog, turnServiceTier } from "./model-catalog.js";
 import { OutputSpeedTracker } from "./output-speed.js";
 import { quotaErrorMessage, readRuntimeQuota, resetRuntimeQuota } from "./runtime-quota.js";
+import { cleanupAttachmentCache, prepareAttachmentInputs } from "./attachment-inputs.js";
 
 requireAgentPackageRuntime();
 
@@ -167,12 +169,6 @@ let detectedCodexVersion: string | null = null;
 let tokenUsageBackfillRunning = false;
 const appServerSecurity = threadStartSecurity(config.yolo);
 let availableModels: ModelDescriptor[] = [];
-
-type AppServerUserInput =
-  | { type: "text"; text: string; text_elements?: never[] }
-  | { type: "localImage"; path: string }
-  | { type: "localAudio"; path: string }
-  | { type: "mention"; name: string; path: string };
 
 function timestamp(): string {
   return new Date().toISOString();
@@ -802,56 +798,14 @@ async function startThread(workspacePath: string, model?: string): Promise<Threa
   });
 }
 
-function attachmentDownloadUrl(attachment: AttachmentDescriptor): string {
+const attachmentDirectory = path.join(config.stateDirectory, "attachments");
+
+function downloadAttachment(attachment: AttachmentDescriptor, signal: AbortSignal) {
   const url = new URL(config.controlUrl);
   url.protocol = url.protocol === "wss:" ? "https:" : "http:";
   url.pathname = `/agent/attachments/${attachment.id}`;
   url.search = "";
-  return url.toString();
-}
-
-async function prepareAttachmentInputs(attachments: AttachmentDescriptor[] = []): Promise<AppServerUserInput[]> {
-  if (attachments.length === 0) return [];
-  const directory = path.join(config.stateDirectory, "attachments");
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const inputs: AppServerUserInput[] = [];
-  for (const attachment of attachments) {
-    const safeName = path.basename(attachment.name).replace(/[^\p{L}\p{N}._ -]+/gu, "_").slice(0, 120) || "attachment";
-    const finalPath = path.join(directory, `${attachment.id}-${safeName}`);
-    let validCache = false;
-    if (existsSync(finalPath)) {
-      validCache = createHash("sha256").update(readFileSync(finalPath)).digest("hex") === attachment.sha256;
-      if (!validCache) unlinkSync(finalPath);
-    }
-    if (!validCache) {
-      const response = await outboundNetwork.fetch(attachmentDownloadUrl(attachment), {
-        headers: { Authorization: `Bearer ${attachment.downloadToken}` },
-      });
-      if (!response.ok) throw new Error(`无法下载附件 ${attachment.name} (${response.status})`);
-      const content = Buffer.from(await response.arrayBuffer());
-      if (content.length !== attachment.size) throw new Error(`附件大小校验失败：${attachment.name}`);
-      const digest = createHash("sha256").update(content).digest("hex");
-      if (digest !== attachment.sha256) throw new Error(`附件哈希校验失败：${attachment.name}`);
-      const temporaryPath = `${finalPath}.tmp-${process.pid}`;
-      writeFileSync(temporaryPath, content, { mode: 0o600 });
-      renameSync(temporaryPath, finalPath);
-    }
-    if (attachment.mediaType.startsWith("image/")) inputs.push({ type: "localImage", path: finalPath });
-    else if (attachment.mediaType.startsWith("audio/")) inputs.push({ type: "localAudio", path: finalPath });
-    else inputs.push({ type: "mention", name: attachment.name, path: finalPath });
-  }
-  return inputs;
-}
-
-function cleanupAttachmentCache(): void {
-  const directory = path.join(config.stateDirectory, "attachments");
-  if (!existsSync(directory)) return;
-  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-  for (const name of readdirSync(directory)) {
-    const filePath = path.join(directory, name);
-    try { if (statSync(filePath).isFile() && statSync(filePath).mtimeMs < cutoff) unlinkSync(filePath); }
-    catch (error) { console.warn("[agent] unable to clean attachment cache", error instanceof Error ? error.message : error); }
-  }
+  return outboundNetwork.fetch(url, { headers: { Authorization: `Bearer ${attachment.downloadToken}` }, signal });
 }
 
 async function startTurnForConversation(input: {
@@ -865,6 +819,7 @@ async function startTurnForConversation(input: {
   effort?: ReasoningEffort;
   fastMode?: boolean;
   attachments?: AttachmentDescriptor[];
+  previousAttachments?: AttachmentDescriptor[];
   workspace?: WorkspaceDescriptor;
   reservationHeld?: boolean;
 }): Promise<void> {
@@ -882,7 +837,7 @@ async function startTurnForConversation(input: {
   try {
     conversationByThread.set(input.threadId, input.conversationId);
     await ensureThreadLoaded(input.threadId);
-    const attachmentInputs = await prepareAttachmentInputs(input.attachments);
+    const attachmentInputs = await prepareAttachmentInputs(attachmentDirectory, downloadAttachment, input.attachments, input.previousAttachments);
     const result = await appServer.request<TurnResult>("turn/start", {
       threadId: input.threadId,
       input: [{ type: "text", text: input.prompt, text_elements: [] }, ...attachmentInputs],
@@ -1034,6 +989,7 @@ async function executeCommand(commandId: string, command: ControlCommand): Promi
         ...(command.effort ? { effort: command.effort } : {}),
         ...(command.fastMode !== undefined ? { fastMode: command.fastMode } : {}),
         ...(command.attachments ? { attachments: command.attachments } : {}),
+        ...(command.previousAttachments ? { previousAttachments: command.previousAttachments } : {}),
       });
       break;
     }
@@ -1041,7 +997,7 @@ async function executeCommand(commandId: string, command: ControlCommand): Promi
       if (activeCompactionsByThread.has(command.threadId)) {
         throw categorizedError("当前会话正在压缩上下文，暂时不能追加指令", "active_turn_busy");
       }
-      const attachmentInputs = await prepareAttachmentInputs(command.attachments);
+      const attachmentInputs = await prepareAttachmentInputs(attachmentDirectory, downloadAttachment, command.attachments, command.previousAttachments);
       await appServer.request("turn/steer", {
         threadId: command.threadId,
         expectedTurnId: command.turnId,
@@ -1155,7 +1111,7 @@ function connect(): void {
         maxConcurrentRuns: config.maxConcurrentRuns,
         workspaces: config.workspaces,
         models: availableModels,
-        capabilities: [WORKSPACE_FILE_READ_CAPABILITY, QUOTA_READ_CAPABILITY, ...(config.runtime === "codex" ? [QUOTA_RESET_CAPABILITY] : []), ...(availableModels.some((model) => model.supportsFastMode) ? [FAST_MODE_CAPABILITY] : []), ...(nodeTerminals.available ? [TERMINAL_PTY_CAPABILITY, TERMINAL_WORKSPACE_CAPABILITY] : []), ...(nodeFiles ? [NODE_FILES_CAPABILITY] : []), ...(nodeFiles?.direct.available ? [NODE_FILES_DIRECT_CAPABILITY] : [])],
+        capabilities: [WORKSPACE_FILE_READ_CAPABILITY, QUOTA_READ_CAPABILITY, ATTACHMENT_CONTEXT_CAPABILITY, ...(config.runtime === "codex" ? [QUOTA_RESET_CAPABILITY] : []), ...(availableModels.some((model) => model.supportsFastMode) ? [FAST_MODE_CAPABILITY] : []), ...(nodeTerminals.available ? [TERMINAL_PTY_CAPABILITY, TERMINAL_WORKSPACE_CAPABILITY] : []), ...(nodeFiles ? [NODE_FILES_CAPABILITY] : []), ...(nodeFiles?.direct.available ? [NODE_FILES_DIRECT_CAPABILITY] : [])],
       },
     });
   });
@@ -1326,8 +1282,9 @@ async function bootstrap(): Promise<void> {
     catch (error) { console.warn("[agent] node files unavailable:", error instanceof Error ? error.message : "初始化失败"); }
     await nodeFiles?.direct.initialize();
   }
-  cleanupAttachmentCache();
-  attachmentCleanupTimer = setInterval(cleanupAttachmentCache, 60 * 60 * 1000);
+  const cleanAttachments = () => cleanupAttachmentCache(attachmentDirectory, config.attachmentCacheRetentionDays);
+  cleanAttachments();
+  attachmentCleanupTimer = setInterval(cleanAttachments, 24 * 60 * 60 * 1000);
   try {
     await appServer.start();
     const cachedModels = readModelCache();

@@ -41,6 +41,7 @@ export interface NodeRecord {
   maxConcurrentRuns: number;
   activeRuns: number;
   status: "online" | "offline";
+  runtimeRemovedAt: string | null;
   accessMode: "enrolled" | "revoked" | "legacy";
   bootId: string | null;
   lastSeenAt: string;
@@ -347,7 +348,8 @@ const taskCenterEntriesSql = `
     SELECT latest.id FROM runs latest WHERE latest.conversation_id = c.id
     ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
   )
-  WHERE (x.id IS NOT NULL OR r.status IN (${taskCenterBusyStatusSql})
+  WHERE n.runtime_removed_at IS NULL
+    AND (x.id IS NOT NULL OR r.status IN (${taskCenterBusyStatusSql})
     OR COALESCE(r.finished_at, r.created_at) >= ?)
     AND (c.task_center_cleared_at IS NULL OR r.status IN (${taskCenterBusyStatusSql})
       OR MAX(COALESCE(x.attention_at, ''), COALESCE(r.created_at, ''), COALESCE(r.finished_at, '')) > c.task_center_cleared_at)`;
@@ -652,6 +654,7 @@ export class ControlDatabase {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS attachments_expiry_idx ON attachments(status, expires_at);
+      CREATE INDEX IF NOT EXISTS attachments_conversation_idx ON attachments(conversation_id, created_at);
       CREATE TABLE IF NOT EXISTS conversation_opened_files (
         id TEXT PRIMARY KEY,
         conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -735,6 +738,7 @@ export class ControlDatabase {
     this.ensureColumn("nodes", "runtime", "TEXT NOT NULL DEFAULT 'codex'");
     // NULL for nodes from Agents that predate shared machines: their id is the machine.
     this.ensureColumn("nodes", "machine_id", "TEXT");
+    this.ensureColumn("nodes", "runtime_removed_at", "TEXT");
     this.ensureColumn("workspaces", "source", "TEXT NOT NULL DEFAULT 'config'");
     this.ensureColumn("workspaces", "is_default", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("workspaces", "status", "TEXT NOT NULL DEFAULT 'valid'");
@@ -1065,12 +1069,13 @@ export class ControlDatabase {
     return ids;
   }
 
-  listNodes(): NodeRecord[] {
+  listNodes(includeRemoved = false): NodeRecord[] {
     const rows = this.sqlite.prepare(`
       SELECT n.*, ${nodeNameSql("n")} AS display_label,
         EXISTS(SELECT 1 FROM node_credentials nc WHERE nc.node_id = COALESCE(n.machine_id, n.id)) AS has_credentials,
         EXISTS(SELECT 1 FROM node_credentials nc WHERE nc.node_id = COALESCE(n.machine_id, n.id) AND nc.revoked_at IS NULL) AS has_active_credentials
-      FROM nodes n ORDER BY n.status DESC, n.name
+      FROM nodes n ${includeRemoved ? "" : "WHERE n.runtime_removed_at IS NULL"}
+      ORDER BY n.status DESC, n.name
     `).all() as Row[];
     const workspaceStatement = this.sqlite.prepare(`
       SELECT w.*, ${workspaceConversationCountSql}
@@ -1092,6 +1097,7 @@ export class ControlDatabase {
       maxConcurrentRuns: Number(row.max_concurrent_runs),
       activeRuns: Number(row.active_runs),
       status: text(row, "status") as NodeRecord["status"],
+      runtimeRemovedAt: nullableText(row, "runtime_removed_at"),
       accessMode: Number(row.has_active_credentials) === 1 ? "enrolled" : Number(row.has_credentials) === 1 ? "revoked" : "legacy",
       bootId: nullableText(row, "boot_id"),
       lastSeenAt: text(row, "last_seen_at"),
@@ -1387,6 +1393,10 @@ export class ControlDatabase {
     return rows.map((row) => this.conversationFromRow(row));
   }
 
+  ownsConversation(nodeId: string, conversationId: string): boolean {
+    return Boolean(this.sqlite.prepare("SELECT 1 FROM conversations WHERE id = ? AND node_id = ?").get(conversationId, nodeId));
+  }
+
   listTokenUsageBackfill(nodeId: string): Array<{ conversationId: string; threadId: string }> {
     const rows = this.sqlite.prepare(`
       SELECT id, remote_thread_id
@@ -1413,6 +1423,8 @@ export class ControlDatabase {
     if (options.nodeId) {
       predicates.push("c.node_id = ?");
       baseParameters.push(options.nodeId);
+    } else {
+      predicates.push("n.runtime_removed_at IS NULL");
     }
     const query = options.query?.trim();
     if (query) {
@@ -2073,6 +2085,8 @@ export class ControlDatabase {
     if (conversationId) {
       clauses.push("conversation_id = ?");
       values.push(conversationId);
+    } else {
+      clauses.push("node_id IN (SELECT id FROM nodes WHERE runtime_removed_at IS NULL)");
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = this.sqlite.prepare(`SELECT * FROM approvals ${where} ORDER BY requested_at DESC`).all(...values) as Row[];
@@ -2209,7 +2223,8 @@ export class ControlDatabase {
 
   unreadConversationCounts(): { unreadCount: number; nodeUnreadCounts: Record<string, number> } {
     const rows = this.sqlite.prepare(
-      "SELECT node_id, COUNT(*) AS count FROM notifications WHERE read_at IS NULL GROUP BY node_id",
+      `SELECT x.node_id, COUNT(*) AS count FROM notifications x JOIN nodes n ON n.id = x.node_id
+      WHERE x.read_at IS NULL AND n.runtime_removed_at IS NULL GROUP BY x.node_id`,
     ).all() as Row[];
     return {
       unreadCount: rows.reduce((total, row) => total + Number(row.count), 0),
@@ -2264,7 +2279,8 @@ export class ControlDatabase {
 
   markAllNotificationsRead(now: string): number {
     return Number(this.sqlite.prepare(
-      "UPDATE notifications SET read_at = ?, manual_unread_at = NULL WHERE read_at IS NULL",
+      `UPDATE notifications SET read_at = ?, manual_unread_at = NULL WHERE read_at IS NULL
+      AND node_id IN (SELECT id FROM nodes WHERE runtime_removed_at IS NULL)`,
     ).run(now).changes);
   }
 
@@ -2683,6 +2699,72 @@ export class ControlDatabase {
     return Number(row.count);
   }
 
+  isRuntimeRemoved(nodeId: string): boolean {
+    return Boolean(this.sqlite.prepare("SELECT 1 FROM nodes WHERE id = ? AND runtime_removed_at IS NOT NULL").get(nodeId));
+  }
+
+  removeRuntime(nodeId: string, keepHistory: boolean, now: string):
+    | { status: "removed"; expiredAttachments: Array<Pick<AttachmentRecord, "id" | "storageKey">> }
+    | { status: "missing" | "busy" } {
+    return this.transaction(() => {
+      const node = this.sqlite.prepare("SELECT active_runs, status, runtime_removed_at FROM nodes WHERE id = ?").get(nodeId) as Row | undefined;
+      if (!node) return { status: "missing" };
+      if (node.runtime_removed_at !== null) return { status: "removed", expiredAttachments: [] };
+      const online = node.status === "online";
+      const busy = Number(node.active_runs) > 0 || this.sqlite.prepare(`
+        SELECT 1 FROM conversations c WHERE c.node_id = ? AND (
+          (? AND c.status = 'creating')
+          OR json_extract(c.compaction_json, '$.status') IN ('queued', 'dispatching', 'running', 'recovering')
+          OR EXISTS (SELECT 1 FROM runs r WHERE r.conversation_id = c.id AND (
+            r.status IN ('dispatching', 'running', 'waiting_approval', 'recovering') OR (? AND r.status = 'queued')
+          ))
+        ) LIMIT 1
+      `).get(nodeId, Number(online), Number(online));
+      if (busy) return { status: "busy" };
+
+      if (!online && keepHistory) {
+        const reason = "运行时已移除，排队任务已取消";
+        const queued = this.sqlite.prepare(`SELECT r.id FROM runs r JOIN conversations c ON c.id = r.conversation_id
+          WHERE c.node_id = ? AND r.status = 'queued'`).all(nodeId) as Row[];
+        for (const run of queued) this.failRun(text(run, "id"), reason, now);
+        const creating = this.sqlite.prepare("SELECT id FROM conversations WHERE node_id = ? AND status = 'creating'").all(nodeId) as Row[];
+        for (const conversation of creating) this.failConversation(text(conversation, "id"), reason, now);
+        this.sqlite.prepare("UPDATE commands SET status = 'failed', error = ?, updated_at = ? WHERE node_id = ? AND status IN ('queued', 'accepted')")
+          .run(reason, now, nodeId);
+      }
+
+      this.sqlite.prepare(`
+        UPDATE nodes SET runtime_removed_at = ?, status = 'offline', active_runs = 0,
+          connected_at = NULL, updated_at = ? WHERE id = ?
+      `).run(now, now, nodeId);
+      const expiredAttachments = keepHistory ? [] : this.deleteRuntimeHistory([nodeId], now);
+      return { status: "removed", expiredAttachments };
+    });
+  }
+
+  restoreRuntime(nodeId: string, now: string): void {
+    this.sqlite.prepare("UPDATE nodes SET runtime_removed_at = NULL, updated_at = ? WHERE id = ? AND runtime_removed_at IS NOT NULL")
+      .run(now, nodeId);
+  }
+
+  private deleteRuntimeHistory(nodeIds: string[], expireAttachmentsAt?: string): Array<Pick<AttachmentRecord, "id" | "storageKey">> {
+    const entries = `(${nodeIds.map(() => "?").join(", ")})`;
+    const nodeAttachments = `FROM attachments WHERE conversation_id IN (SELECT id FROM conversations WHERE node_id IN ${entries})`;
+    const attachments = (this.sqlite.prepare(`SELECT id, storage_key ${nodeAttachments}`).all(...nodeIds) as Row[])
+      .map((row) => ({ id: text(row, "id"), storageKey: text(row, "storage_key") }));
+    if (expireAttachmentsAt) {
+      // Retain cleanup records until their files are removed, so the expiry job can retry a failed unlink.
+      this.sqlite.prepare(`UPDATE attachments SET expires_at = MIN(expires_at, ?), status = 'consumed'
+        WHERE conversation_id IN (SELECT id FROM conversations WHERE node_id IN ${entries})`).run(expireAttachmentsAt, ...nodeIds);
+    } else {
+      this.sqlite.prepare(`DELETE ${nodeAttachments}`).run(...nodeIds);
+    }
+    for (const table of ["events", "approvals", "commands", "conversations"]) {
+      this.sqlite.prepare(`DELETE FROM ${table} WHERE node_id IN ${entries}`).run(...nodeIds);
+    }
+    return attachments;
+  }
+
   /**
    * Removes every runtime entry of a machine with their conversations and
    * history, plus the machine's credentials so none of its Agents can
@@ -2695,13 +2777,9 @@ export class ControlDatabase {
     try {
       const nodeIds = this.machineNodeIds(machineId);
       const entries = `(${nodeIds.map(() => "?").join(", ")})`;
-      let attachmentStorageKeys: string[] = [];
+      const attachmentStorageKeys = nodeIds.length > 0 ? this.deleteRuntimeHistory(nodeIds).map((attachment) => attachment.storageKey) : [];
       if (nodeIds.length > 0) {
-        const nodeAttachments = `FROM attachments WHERE conversation_id IN (SELECT id FROM conversations WHERE node_id IN ${entries})`;
-        attachmentStorageKeys = (this.sqlite.prepare(`SELECT storage_key ${nodeAttachments}`).all(...nodeIds) as Row[])
-          .map((row) => text(row, "storage_key"));
-        this.sqlite.prepare(`DELETE ${nodeAttachments}`).run(...nodeIds);
-        for (const table of ["events", "approvals", "commands", "conversations", "deliveries", "node_quotas", "node_quota_resets"]) {
+        for (const table of ["deliveries", "node_quotas", "node_quota_resets"]) {
           this.sqlite.prepare(`DELETE FROM ${table} WHERE node_id IN ${entries}`).run(...nodeIds);
         }
         this.sqlite.prepare(`DELETE FROM nodes WHERE id IN ${entries}`).run(...nodeIds);

@@ -5,6 +5,7 @@ export const WORKSPACE_FILE_READ_CAPABILITY = "workspace_file_read_v1" as const;
 export const FAST_MODE_CAPABILITY = "fast_mode_v1" as const;
 export const QUOTA_READ_CAPABILITY = "quota_read_v1" as const;
 export const QUOTA_RESET_CAPABILITY = "quota_reset_v1" as const;
+export const ATTACHMENT_CONTEXT_CAPABILITY = "attachment_context_v1" as const;
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
@@ -406,6 +407,7 @@ export interface StartRunCommand {
   effort?: ReasoningEffort;
   fastMode?: boolean;
   attachments?: AttachmentDescriptor[];
+  previousAttachments?: AttachmentDescriptor[];
 }
 
 export interface SteerRunCommand {
@@ -416,6 +418,7 @@ export interface SteerRunCommand {
   turnId: string;
   prompt: string;
   attachments?: AttachmentDescriptor[];
+  previousAttachments?: AttachmentDescriptor[];
 }
 
 export interface InterruptRunCommand {

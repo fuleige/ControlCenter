@@ -16,6 +16,7 @@ import {
 } from "react";
 import { NodeToolButtons, openNodeTerminal } from "./NodeToolButtons";
 import { ToolIcon } from "./node-tools-ui";
+import { ChatAttachmentPreview } from "./ChatAttachmentPreview";
 import { NodeQuotaDialog } from "./NodeQuotaDialog";
 import { runtimeDefaults, runtimeLabel, supportsFastMode } from "./conversation-options";
 import { OutputSpeed } from "./OutputSpeed";
@@ -60,7 +61,7 @@ import {
   listConversations,
   listConversationOpenedFiles,
   listEnrollmentTokens,
-  listNodes,
+  listNodeInventory,
   listNodeWorkspaces,
   listPendingApprovals,
   markAllNotificationsRead,
@@ -70,6 +71,8 @@ import {
   loginAdmin,
   logoutAdmin,
   openWorkspaceFile,
+  removeNodeRuntime,
+  restoreNodeRuntime,
   retryRun,
   resolveApproval,
   revokeNodeAccess,
@@ -134,6 +137,8 @@ const historyCollapsedStorageKey = "controller-center:history-collapsed";
 const streamRevisionStorageKey = "controller-center:stream-revision";
 const browserSessionStorageKey = "controller-center:browser-session";
 const quotaSnapshotsStorageKey = "controller-center:quota-snapshots";
+const navigationModifier = typeof navigator !== "undefined" && /Mac/u.test(navigator.platform) ? "Meta" : "Control";
+const navigationShortcut = navigationModifier === "Meta" ? "⌘ + Shift" : "Ctrl + Shift";
 const enrollmentRefreshIntervalMs = 10_000;
 const connectedSafetySyncIntervalMs = 60_000;
 const disconnectedFallbackSyncIntervalMs = 10_000;
@@ -317,7 +322,7 @@ export function buildTimeline(detail: ConversationDetail | null): TimelineEntry[
       complete: message.complete || Boolean(message.runId && finishedRuns.has(message.runId)),
       outputStats: message.outputStats,
     }))
-    .filter((entry) => entry.content.trim())
+    .filter((entry) => entry.content.trim() || entry.attachmentIds.length > 0)
     .sort((left, right) => left.at.localeCompare(right.at));
 }
 
@@ -1808,7 +1813,7 @@ function NodePanel({
   onOpenSwitcher,
   onOpenTasks,
   onOpenSettings,
-  terminalWorkspace,
+  toolWorkspace,
   onCloseMobile,
   quotaAlerts,
   reconnects,
@@ -1826,8 +1831,7 @@ function NodePanel({
   onOpenSwitcher: () => void;
   onOpenTasks: () => void;
   onOpenSettings: () => void;
-  /** Where the selected node's terminal opens: the workspace of the conversation on screen. */
-  terminalWorkspace: { id: string; name: string } | null;
+  toolWorkspace: { id: string; name: string } | null;
   /** Closes the node drawer on phones. */
   onCloseMobile: () => void;
   /** Quota windows near their limit, from results this browser has seen. */
@@ -1861,7 +1865,7 @@ function NodePanel({
   }
 
   return (
-    <aside className="pane nodes-pane">
+    <aside className="pane nodes-pane" aria-keyshortcuts={`${navigationModifier}+Shift+ArrowLeft ${navigationModifier}+Shift+ArrowRight`}>
       <div className="brand">
         <div className="brand-mark">CC</div>
         <div className="brand-copy"><strong>Controller Center</strong><span>Codex / Claude 节点控制台</span></div>
@@ -1880,7 +1884,7 @@ function NodePanel({
       >
         {collapsed ? "›" : "‹"}
       </button>
-      <div className="pane-heading"><span>节点</span><small>{nodes.filter((node) => node.status === "online").length} 在线</small></div>
+      <div className="pane-heading" title={`${navigationShortcut} + ← / → 切换节点`}><span>节点</span><small>{nodes.filter((node) => node.status === "online").length} 在线</small></div>
       <div className="node-list">
         {nodes.map((node) => {
           const nodeAttention = nodeUnreadCounts[node.id] ?? 0;
@@ -1933,7 +1937,7 @@ function NodePanel({
                 </button>
               </div>
             </div>
-            {selectedId === node.id && <NodeToolButtons nodeId={node.id} online={node.status === "online"} workspace={terminalWorkspace} />}
+            {selectedId === node.id && <NodeToolButtons nodeId={node.id} online={node.status === "online"} workspace={toolWorkspace} />}
             {editingId === node.id && (
               <form className="node-rename" onSubmit={(event) => void saveName(event, node)}>
                 <div className="node-rename-head">
@@ -2100,7 +2104,7 @@ function ConversationPanel({
   }
 
   return (
-    <aside className="pane conversations-pane">
+    <aside className="pane conversations-pane" aria-keyshortcuts={`${navigationModifier}+Shift+ArrowUp ${navigationModifier}+Shift+ArrowDown`}>
       <div className="mobile-pane-title">
         <button className="icon-button" onClick={onBack} aria-label="返回会话">‹</button>
         <span>历史会话</span>
@@ -2115,7 +2119,7 @@ function ConversationPanel({
       >
         {collapsed ? "›" : "‹"}
       </button>
-      <div className="pane-heading">
+      <div className="pane-heading" title={`${navigationShortcut} + ↑ / ↓ 切换会话`}>
         <div><span>{node?.name ?? "选择节点"}</span>{node && <small><RuntimeIcon runtime={node.runtime} />{runtimeLabel(node)} · {total} 个{query || filter !== "all" ? "匹配" : "历史"}会话</small>}</div>
         <span className="history-rail-label" aria-hidden="true">历史会话</span>
         <button className={`new-button ${node && !selectedId ? "active" : ""}`} disabled={!node} onClick={onNew} aria-label="新建会话" title="新建会话">＋</button>
@@ -2276,16 +2280,31 @@ function ApprovalCard({ approval, onDone }: { approval: Approval; onDone: () => 
 function TimelineCard({
   entry,
   attachments,
+  attachmentTime,
+  onOpenAttachment,
   onOpenLocalPath,
 }: {
   entry: TimelineEntry;
-  attachments: AttachmentRecord[];
+  attachments: ReadonlyMap<string, AttachmentRecord>;
+  attachmentTime: number;
+  onOpenAttachment: (attachment: AttachmentRecord) => void;
   onOpenLocalPath?: (path: string, baseFileId?: string) => void;
 }) {
-  const linkedAttachments = attachments.filter((attachment) => entry.attachmentIds.includes(attachment.id));
   return (
     <article className={`timeline-card timeline-${entry.kind}`} title={formatDate(entry.at)}>
-      {linkedAttachments.length > 0 && <div className="message-attachments">{linkedAttachments.map((attachment) => <span key={attachment.id}>{attachment.mediaType.startsWith("image/") ? "图片" : "文件"} · {attachment.name}</span>)}</div>}
+      {entry.attachmentIds.length > 0 && <div className="message-attachments">{entry.attachmentIds.map((id) => {
+        const attachment = attachments.get(id);
+        return attachment && Date.parse(attachment.expiresAt) > attachmentTime
+          ? <button className="message-attachment" type="button" key={id} title={attachment.name} onClick={() => onOpenAttachment(attachment)}>
+            <span className="message-attachment-icon"><ToolIcon name="file" /></span>
+            <span className="message-attachment-label">{attachment.name}</span>
+            <ToolIcon name="arrow" className="message-attachment-arrow" />
+          </button>
+          : <span className="message-attachment message-attachment-expired" key={id} title={attachment?.name}>
+            <span className="message-attachment-icon"><ToolIcon name="file" /></span>
+            <span className="message-attachment-label">附件已过期</span>
+          </span>;
+      })}</div>}
       <MarkdownContent onOpenLocalPath={onOpenLocalPath}>{entry.content}</MarkdownContent>
       {entry.kind === "agent" && entry.outputStats && <OutputSpeed stats={entry.outputStats} complete={entry.complete ?? true} />}
     </article>
@@ -2642,6 +2661,50 @@ function DeleteNodeDialog({ machine, onCancel, onDeleted }: { machine: NodeMachi
   );
 }
 
+function RemoveRuntimeDialog({ node, onCancel, onRemoved }: { node: NodeRecord; onCancel: () => void; onRemoved: () => void }) {
+  const [keepHistory, setKeepHistory] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const runtime = runtimeLabel(node);
+  useBackLayer(true, () => { if (busy) return false; onCancel(); }, BackLayer.dialog);
+
+  async function remove(): Promise<void> {
+    setBusy(true);
+    setError(null);
+    try {
+      await removeNodeRuntime(node.id, keepHistory);
+      onRemoved();
+    } catch (reason) {
+      setError(formatErrorMessage(reason, `移除 ${runtime}`));
+      setBusy(false);
+    }
+  }
+
+  return <div className="compact-confirm-backdrop" role="presentation">
+    <section className="compact-confirm delete-node-confirm remove-runtime-confirm" role="alertdialog" aria-modal="true" aria-labelledby="remove-runtime-title" onKeyDown={(event) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      if (!busy) onCancel();
+    }}>
+      <span className="compact-confirm-icon" aria-hidden="true">!</span>
+      <div>
+        <h2 id="remove-runtime-title">移除「{node.name}」的 {runtime}？</h2>
+        <p>此运行时将从节点列表移除，打开的终端和文件任务会断开。可在「节点接入」恢复后使用原配置启动。</p>
+        <label className="remove-runtime-history">
+          <input type="checkbox" checked={keepHistory} onChange={(event) => setKeepHistory(event.target.checked)} disabled={busy} />
+          <span>保留会话历史</span>
+        </label>
+        {!keepHistory && <p className="form-error">此运行时在控制中心的会话、消息、任务和附件将永久删除。</p>}
+        {error && <p role="alert" className="form-error">{error}</p>}
+      </div>
+      <div className="compact-confirm-actions remove-runtime-actions">
+        <button type="button" disabled={busy} onClick={onCancel} autoFocus>取消</button>
+        <button className="danger-button" type="button" disabled={busy} onClick={() => void remove()}>{busy ? "正在移除…" : keepHistory ? "确认移除" : "移除并删除历史"}</button>
+      </div>
+    </section>
+  </div>;
+}
+
 function EnrollmentSettings({ nodes, onNodesChanged }: { nodes: NodeRecord[]; onNodesChanged: () => Promise<void> | void }) {
   const [entries, setEntries] = useState<EnrollmentToken[]>([]);
   const [busy, setBusy] = useState(false);
@@ -2650,6 +2713,8 @@ function EnrollmentSettings({ nodes, onNodesChanged }: { nodes: NodeRecord[]; on
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [confirmNodeId, setConfirmNodeId] = useState<string | null>(null);
   const [deletingMachine, setDeletingMachine] = useState<NodeMachine | null>(null);
+  const [removingRuntime, setRemovingRuntime] = useState<NodeRecord | null>(null);
+  const [runtimeNotice, setRuntimeNotice] = useState<string | null>(null);
   const machines = useMemo(() => groupNodeMachines(nodes), [nodes]);
   const [clock, setClock] = useState(Date.now());
   const [agentPackage, setAgentPackage] = useState<AgentPackageInfo | null>(null);
@@ -2662,7 +2727,9 @@ function EnrollmentSettings({ nodes, onNodesChanged }: { nodes: NodeRecord[]; on
   const [packageDownloading, setPackageDownloading] = useState(false);
   const [packageLinkBusy, setPackageLinkBusy] = useState(false);
   const [packageLink, setPackageLink] = useState<AgentPackageDownloadLink | null>(null);
+  const [clearPackageProxyEnv, setClearPackageProxyEnv] = useState(true);
   const [packageCopyStatus, setPackageCopyStatus] = useState('');
+  const [wgetCopyCount, setWgetCopyCount] = useState(0);
   const [packageError, setPackageError] = useState<string | null>(null);
   const usedIds = useRef(new Set<string>());
   const refreshRevision = useRef(0);
@@ -2745,9 +2812,14 @@ function EnrollmentSettings({ nodes, onNodesChanged }: { nodes: NodeRecord[]; on
   async function copyPackageCommand(): Promise<void> {
     if (!packageLink || Date.parse(packageLink.expiresAt) <= clock) return;
     const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+    const wget = `wget -O ${quote(packageLink.fileName)} ${quote(packageLink.url)}`;
+    const command = clearPackageProxyEnv
+      ? `env -u http_proxy -u https_proxy -u all_proxy -u no_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u NO_PROXY ${wget}`
+      : wget;
     try {
-      await navigator.clipboard.writeText(`wget -O ${quote(packageLink.fileName)} ${quote(packageLink.url)}`);
+      await navigator.clipboard.writeText(command);
       setPackageCopyStatus('wget 命令已复制');
+      setWgetCopyCount((count) => count + 1);
     } catch { setPackageCopyStatus('无法自动复制，可手动复制下载链接'); }
   }
 
@@ -2800,6 +2872,21 @@ function EnrollmentSettings({ nodes, onNodesChanged }: { nodes: NodeRecord[]; on
     await onNodesChanged();
   }
 
+  async function restoreRuntime(node: NodeRecord): Promise<void> {
+    setBusy(true);
+    setError(null);
+    setRuntimeNotice(null);
+    try {
+      await restoreNodeRuntime(node.id);
+      await onNodesChanged();
+      setRuntimeNotice(`已恢复 ${runtimeLabel(node)} 接入，请在节点上启动 Agent。`);
+    } catch (reason) {
+      setError(formatErrorMessage(reason, `恢复 ${runtimeLabel(node)} 接入`));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return <section className="enrollment-settings">
     <div className="settings-copy enrollment-heading">
       <div><h3>节点接入</h3><p>Token 有效期 10 分钟，注册一次即失效。</p></div>
@@ -2829,7 +2916,21 @@ function EnrollmentSettings({ nodes, onNodesChanged }: { nodes: NodeRecord[]; on
         </details>}
       </div>}
       {packageLink && <div className="agent-package-link">
-        <div><span role="status">{Date.parse(packageLink.expiresAt) <= clock ? '链接已过期，请重新复制' : packageCopyStatus}</span><button type="button" disabled={Date.parse(packageLink.expiresAt) <= clock} onClick={() => void copyPackageCommand()}>复制 wget 命令</button></div>
+        <div>
+          <span role="status">
+            {Date.parse(packageLink.expiresAt) <= clock ? '链接已过期，请重新复制'
+              : packageCopyStatus === 'wget 命令已复制'
+                ? <span key={wgetCopyCount} className="agent-package-copy-feedback">{packageCopyStatus}</span>
+                : packageCopyStatus}
+          </span>
+          <div className="agent-package-wget">
+            <label className="agent-package-proxy">
+              <input type="checkbox" checked={clearPackageProxyEnv} onChange={(event) => setClearPackageProxyEnv(event.target.checked)} />
+              清除代理环境变量
+            </label>
+            <button type="button" disabled={Date.parse(packageLink.expiresAt) <= clock} onClick={() => void copyPackageCommand()}>复制 wget 命令</button>
+          </div>
+        </div>
         <details open={packageCopyStatus.includes('手动')} key={packageLink.url}>
           <summary>查看链接 · 有效至 {new Date(packageLink.expiresAt).toLocaleTimeString()}</summary>
           <input readOnly aria-label="客户端临时下载链接" value={packageLink.url} onFocus={event => event.target.select()} />
@@ -2838,6 +2939,7 @@ function EnrollmentSettings({ nodes, onNodesChanged }: { nodes: NodeRecord[]; on
       </div>}
     </div>
     {(error ?? refreshError ?? packageError) && <p className="form-error workspace-settings-error">{error ?? refreshError ?? packageError}</p>}
+    {runtimeNotice && <p className="enrollment-runtime-notice" role="status">{runtimeNotice}</p>}
     {machines.length > 0 && <div className="enrollment-nodes">
       <header><strong>已登记节点 <small>{machines.length}</small></strong></header>
       {machines.map((machine) => {
@@ -2846,7 +2948,12 @@ function EnrollmentSettings({ nodes, onNodesChanged }: { nodes: NodeRecord[]; on
           <div>
             <strong>{node.name}</strong>
             <small>{node.accessMode === "enrolled" ? "独立凭证" : node.accessMode === "revoked" ? "接入已撤销" : "旧共享凭证"}{machine.entries.length > 1 ? ` · ${machine.entries.length} 个运行时` : ""}</small>
-            {machine.entries.map((entry) => <small key={entry.id} className="enrollment-node-runtime" title={entry.codexVersion}><RuntimeIcon runtime={entry.runtime} />{runtimeLabel(entry)}{entry.codexVersion && entry.codexVersion !== "unavailable" ? ` ${entry.codexVersion}` : ""} · {entry.status === "online" ? "在线" : "离线"}{entry.permissionMode === "danger-full-access" ? " · 全权限" : ""}</small>)}
+            {machine.entries.map((entry) => <div className="enrollment-runtime-row" key={entry.id}>
+              <small className="enrollment-node-runtime" title={entry.codexVersion}><RuntimeIcon runtime={entry.runtime} />{runtimeLabel(entry)}{entry.codexVersion && entry.codexVersion !== "unavailable" ? ` ${entry.codexVersion}` : ""} · {entry.runtimeRemovedAt ? "已移除" : entry.status === "online" ? "在线" : "离线"}{!entry.runtimeRemovedAt && entry.permissionMode === "danger-full-access" ? " · 全权限" : ""}</small>
+              {entry.runtimeRemovedAt
+                ? <button type="button" aria-label={`恢复 ${runtimeLabel(entry)} 接入`} title={entry.accessMode === "revoked" ? "请先重新注册整台机器" : undefined} disabled={busy || entry.accessMode === "revoked"} onClick={() => void restoreRuntime(entry)}>恢复接入</button>
+                : <button type="button" className="danger-text" aria-label={`移除 ${runtimeLabel(entry)}`} disabled={busy} onClick={() => { setRuntimeNotice(null); setError(null); setConfirmNodeId(null); setRemovingRuntime(entry); }}>移除</button>}
+            </div>)}
           </div>
           {confirmNodeId === machine.id ? <div className="enrollment-node-confirm"><span>{machine.entries.length > 1 ? `这台机器上的 ${machineRuntimeLabels(machine)} 节点都会立即断开` : "Agent 会立即断开"}，节点与会话记录保留</span><button type="button" onClick={() => setConfirmNodeId(null)}>取消</button><button type="button" className="danger-text" disabled={busy} onClick={() => void revokeAccess(node)}>确认撤销</button></div>
             : <div className="enrollment-node-actions">
@@ -2857,6 +2964,10 @@ function EnrollmentSettings({ nodes, onNodesChanged }: { nodes: NodeRecord[]; on
       })}
     </div>}
     {deletingMachine && <DeleteNodeDialog machine={deletingMachine} onCancel={() => setDeletingMachine(null)} onDeleted={() => void nodeDeleted()} />}
+    {removingRuntime && <RemoveRuntimeDialog node={removingRuntime} onCancel={() => setRemovingRuntime(null)} onRemoved={() => {
+      setRemovingRuntime(null);
+      void onNodesChanged();
+    }} />}
     {entries.length > 0 && <div className="enrollment-history">
       <header><strong>注册 Token</strong><span>到期自动清理</span></header>
       {entries.map((entry) => {
@@ -2889,6 +3000,7 @@ function EnrollmentSettings({ nodes, onNodesChanged }: { nodes: NodeRecord[]; on
 function SettingsPanel({
   settings,
   nodes,
+  removedRuntimes,
   onClose,
   onSaved,
   onNodesChanged,
@@ -2897,6 +3009,7 @@ function SettingsPanel({
 }: {
   settings: GlobalSettings;
   nodes: NodeRecord[];
+  removedRuntimes: NodeRecord[];
   onClose: () => void;
   onSaved: (settings: GlobalSettings) => void;
   onNodesChanged: () => Promise<void> | void;
@@ -2980,7 +3093,7 @@ function SettingsPanel({
           <div className="settings-actions"><button type="button" onClick={onClose}>取消</button><button className="primary-button" disabled={busy}>{busy ? "保存中…" : "保存设置"}</button></div>
         </form> : section === "workspaces"
           ? <WorkspaceSettings nodes={nodes} initialNodeId={selectedNodeId} onChanged={onNodesChanged} />
-          : <EnrollmentSettings nodes={nodes} onNodesChanged={onNodesChanged} />}
+          : <EnrollmentSettings nodes={[...nodes, ...removedRuntimes]} onNodesChanged={onNodesChanged} />}
       </div>
     </section>
   </div>;
@@ -3455,8 +3568,8 @@ function ChatPanel({
   onNew: () => void;
   /** Opens the node drawer on phones. */
   onOpenNodes: () => void;
-  /** Reports the workspace of the conversation on screen, or the one picked for a draft. */
-  onWorkspaceChange: (workspaceId: string | null) => void;
+  /** Reports which workspace the composer uses for a new conversation. */
+  onWorkspaceChange: (workspace: { nodeId: string; workspaceId: string } | null) => void;
   draftRequestId: string;
   isDraft: boolean;
   onConversationStarted: (conversation: Conversation, run: Run, draftRequestId: string) => void;
@@ -3473,6 +3586,7 @@ function ChatPanel({
   const [fastMode, setFastMode] = useState(false);
   const [messageRequestId, setMessageRequestId] = useState(newDraftRequestId);
   const [uploads, setUploads] = useState<PendingUpload[]>([]);
+  const [attachmentPreview, setAttachmentPreview] = useState<AttachmentRecord | null>(null);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [returningLatest, setReturningLatest] = useState(false);
@@ -3500,6 +3614,21 @@ function ChatPanel({
   const fileHistoryConversationRef = useRef<string | null>(detail?.conversation.id ?? null);
   fileHistoryConversationRef.current = detail?.conversation.id ?? null;
   const timeline = useMemo(() => buildTimeline(detail), [detail]);
+  const attachmentRecords = detail?.attachments;
+  const attachments = useMemo(() => new Map(attachmentRecords?.map((attachment) => [attachment.id, attachment])), [attachmentRecords]);
+  const [attachmentClock, setAttachmentClock] = useState(Date.now);
+  const attachmentTime = Date.now();
+  useEffect(() => {
+    const time = Date.now();
+    let nextExpiry = Infinity;
+    for (const attachment of attachments.values()) {
+      const expires = Date.parse(attachment.expiresAt);
+      if (expires > time) nextExpiry = Math.min(nextExpiry, expires);
+    }
+    if (!Number.isFinite(nextExpiry)) return;
+    const timer = window.setTimeout(() => setAttachmentClock(Date.now()), nextExpiry - time);
+    return () => window.clearTimeout(timer);
+  }, [attachments, attachmentClock]);
   const activeRun = detail?.runs.findLast((run) => ["queued", "dispatching", "running", "waiting_approval", "recovering"].includes(run.status));
   const compaction = detail?.conversation.compaction ?? null;
   const compactionActive = Boolean(compaction && ["queued", "dispatching", "running", "recovering"].includes(compaction.status));
@@ -3649,10 +3778,11 @@ function ChatPanel({
     if (isDraft) storeValue(draftWorkspaceStorageKey, workspaceId || null);
   }, [draftWorkspaceStorageKey, isDraft, workspaceId]);
 
-  const shownWorkspaceId = (isDraft ? workspaceId : detail?.conversation.workspaceId ?? workspaceId) || null;
+  const draftWorkspaceId = isDraft ? workspaceId : null;
+  const workspaceNodeId = node?.id;
   useEffect(() => {
-    onWorkspaceChange(shownWorkspaceId);
-  }, [onWorkspaceChange, shownWorkspaceId]);
+    onWorkspaceChange(workspaceNodeId && draftWorkspaceId ? { nodeId: workspaceNodeId, workspaceId: draftWorkspaceId } : null);
+  }, [onWorkspaceChange, workspaceNodeId, draftWorkspaceId]);
 
   useEffect(() => {
     if (!isDraft) return;
@@ -4149,7 +4279,7 @@ function ChatPanel({
                 ref={timelineVirtualizer.measureElement}
                 style={{ transform: `translateY(${virtualRow.start}px)` }}
               >
-                <TimelineCard entry={entry} attachments={detail?.attachments ?? []} onOpenLocalPath={openAgentFile} />
+                <TimelineCard entry={entry} attachments={attachments} attachmentTime={attachmentTime} onOpenAttachment={setAttachmentPreview} onOpenLocalPath={openAgentFile} />
               </div>;
             })}
           </div>}
@@ -4358,6 +4488,14 @@ function ChatPanel({
           />
         )}
       </form>
+      {attachmentPreview && conversationId && <ChatAttachmentPreview
+        key={attachmentPreview.id}
+        attachment={attachmentPreview}
+        conversationId={conversationId}
+        runtime={node?.runtime}
+        expired={Date.parse(attachmentPreview.expiresAt) <= attachmentTime}
+        onClose={() => setAttachmentPreview(null)}
+      />}
     </main>
   );
 }
@@ -4375,6 +4513,7 @@ function visibleConversationId(context: {
 
 function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }) {
   const [nodes, setNodes] = useState<NodeRecord[]>([]);
+  const [removedRuntimes, setRemovedRuntimes] = useState<NodeRecord[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [conversationTotal, setConversationTotal] = useState(0);
   const [conversationNextCursor, setConversationNextCursor] = useState<string | null>(null);
@@ -4542,13 +4681,13 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
     .sort((left, right) => right.occurredAt - left.occurredAt)[0] ?? null, [backgroundIssues, dismissedBackgroundIssues]);
 
   const selectedNode = nodes.find((node) => node.id === selectedNodeId) ?? null;
-  // The chat reports its workspace; the node's terminal button opens there.
-  const [shownWorkspaceId, setShownWorkspaceId] = useState<string | null>(null);
-  const shownWorkspace = selectedNode?.workspaces.find((workspace) => workspace.id === shownWorkspaceId) ?? null;
-  const terminalWorkspace = useMemo(
-    () => shownWorkspace ? { id: shownWorkspace.id, name: shownWorkspace.name } : null,
-    [shownWorkspace?.id, shownWorkspace?.name],
-  );
+  const [shownDraftWorkspace, setShownDraftWorkspace] = useState<{ nodeId: string; workspaceId: string } | null>(null);
+  const selectedConversation = detail?.conversation.id === selectedConversationId
+    ? detail.conversation : conversations.find((conversation) => conversation.id === selectedConversationId);
+  const toolWorkspaceId = selectedConversationId
+    ? selectedConversation?.workspaceId
+    : shownDraftWorkspace?.nodeId === selectedNodeId ? shownDraftWorkspace.workspaceId : undefined;
+  const toolWorkspace = selectedNode?.workspaces.find((workspace) => workspace.id === toolWorkspaceId) ?? null;
 
   // Status hints use only what this page already has; none asks the server.
   // Quota results are the ones this browser saw in the quota dialog.
@@ -4591,9 +4730,10 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
   const refreshNodes = useCallback(async () => {
     const requestRevision = ++nodesRequestRef.current;
     try {
-      const result = await listNodes();
+      const { data: result, removedRuntimes = [] } = await listNodeInventory();
       if (requestRevision !== nodesRequestRef.current) return;
       setNodes(result);
+      setRemovedRuntimes(removedRuntimes);
       if (result.length === 0 && (selectedNodeIdRef.current || selectedConversationIdRef.current)) {
         commitSelectedNode(null);
         commitSelectedConversation(null);
@@ -5035,8 +5175,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
         const conversationId = data.conversationId
           ?? (data.type.startsWith("conversation.") ? data.resourceId : null);
         const selectedConversationAffected = !conversationId || conversationId === selectedConversationIdRef.current;
-        if (data.type === "node.deleted") {
-          // The node's conversations, approvals and tasks went with it.
+        if (["node.deleted", "node.runtime-removed", "node.runtime-restored"].includes(data.type)) {
           schedule("all", refreshAll, 250);
         } else if (data.type.startsWith("node.")) {
           schedule("nodes", () => void refreshNodes(), 250);
@@ -5099,7 +5238,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
     setMobilePane("chat");
   }
 
-  function selectNode(node: NodeRecord) {
+  const selectNode = useCallback((node: NodeRecord) => {
     setChatOrigin("nodes");
     const nodeChanged = selectedNodeIdRef.current !== node.id;
     if (!nodeChanged) {
@@ -5131,9 +5270,9 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
       setMobilePane("conversations");
     }
     setOverlay(null);
-  }
+  }, [commitDraftRequestId, commitSelectedConversation, commitSelectedNode]);
 
-  function selectConversation(conversation: Conversation) {
+  const selectConversation = useCallback((conversation: Conversation) => {
     setChatOrigin("nodes");
     if (selectedNodeIdRef.current !== conversation.nodeId) {
       conversationSearchRef.current = "";
@@ -5149,7 +5288,48 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
     setMobilePane("chat");
     setOverlay(null);
     void refreshDetail();
-  }
+  }, [commitSelectedConversation, commitSelectedNode, refreshDetail]);
+
+  const keyboardSelection = useRef<"node" | "conversation" | null>(null);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (primaryView !== "workspace" || overlay || event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) return;
+      const primaryModifier = navigationModifier === "Meta" ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+      if (!primaryModifier || !event.shiftKey || event.altKey) return;
+      const horizontal = event.key === "ArrowLeft" || event.key === "ArrowRight";
+      const vertical = event.key === "ArrowUp" || event.key === "ArrowDown";
+      if (!horizontal && !vertical) return;
+      const target = event.target;
+      if ((target instanceof HTMLElement && target.isContentEditable)
+        || (target instanceof Element && target.closest("input, textarea, select, [role='textbox'], [role='menu']"))
+        || document.querySelector("[aria-modal='true']")) return;
+
+      const forward = event.key === "ArrowRight" || event.key === "ArrowDown";
+      if (horizontal) {
+        const index = nodes.findIndex((node) => node.id === selectedNodeIdRef.current);
+        const next = nodes[index === -1 ? (forward ? 0 : nodes.length - 1) : index + (forward ? 1 : -1)];
+        if (!next) return;
+        event.preventDefault();
+        keyboardSelection.current = "node";
+        selectNode(next);
+      } else if (selectedNodeId === selectedNodeIdRef.current) {
+        const index = conversations.findIndex((conversation) => conversation.id === selectedConversationIdRef.current);
+        const next = conversations[index === -1 ? (forward ? 0 : conversations.length - 1) : index + (forward ? 1 : -1)];
+        if (!next) return;
+        event.preventDefault();
+        keyboardSelection.current = "conversation";
+        selectConversation(next);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [conversations, nodes, overlay, primaryView, selectConversation, selectNode, selectedNodeId]);
+
+  useEffect(() => {
+    const kind = keyboardSelection.current;
+    keyboardSelection.current = null;
+    if (kind) document.querySelector(`.${kind}-card.selected`)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [selectedNodeId, selectedConversationId]);
 
   async function removeConversation(conversation: Conversation): Promise<void> {
     await deleteConversation(conversation.id);
@@ -5228,7 +5408,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
           onOpenSwitcher={openQuickSwitcher}
           onOpenTasks={() => { setOverlay(null); setPrimaryView("tasks"); }}
           onOpenSettings={() => setOverlay("settings")}
-          terminalWorkspace={terminalWorkspace}
+          toolWorkspace={toolWorkspace}
           onCloseMobile={() => setMobilePane("chat")}
           quotaAlerts={quotaAlerts}
           reconnects={reconnects}
@@ -5305,7 +5485,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
           onBack={() => setMobilePane("conversations")}
           onNew={beginNewConversation}
           onOpenNodes={() => setMobilePane("nodes")}
-          onWorkspaceChange={setShownWorkspaceId}
+          onWorkspaceChange={setShownDraftWorkspace}
           draftRequestId={draftRequestId}
           isDraft={selectedConversationId === null}
           onConversationStarted={conversationStarted}
@@ -5345,7 +5525,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
         </button>
       </nav>
       {exitArmed && <div className="back-exit-toast" role="status">再按一次返回将离开控制中心</div>}
-      {overlay === "settings" && <SettingsPanel settings={settings} nodes={nodes} selectedNodeId={selectedNodeId} onClose={() => setOverlay(null)} onSaved={setSettings} onNodesChanged={refreshNodes} onLogout={onLogout} />}
+      {overlay === "settings" && <SettingsPanel settings={settings} nodes={nodes} removedRuntimes={removedRuntimes} selectedNodeId={selectedNodeId} onClose={() => setOverlay(null)} onSaved={setSettings} onNodesChanged={refreshNodes} onLogout={onLogout} />}
       {overlay === "switcher" && <QuickSwitcher
         nodes={nodes}
         conversations={quickConversations}

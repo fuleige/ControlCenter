@@ -9,6 +9,7 @@ import {
   CONTROL_PROTOCOL_VERSION,
   WORKSPACE_FILE_READ_CAPABILITY,
   FAST_MODE_CAPABILITY,
+  ATTACHMENT_CONTEXT_CAPABILITY,
   isRecord,
   parseAgentMessage,
   type AgentDurableMessage,
@@ -27,7 +28,7 @@ import { AGENT_PACKAGE_SHARED_PATH, agentPackageLogUrl, registerAgentPackageDown
 import { NodeTools, NodeToolError } from "./node-tools.js";
 import { AgentConnections } from "./connections.js";
 import { NodeQuotas, QuotaRequestError } from "./node-quota.js";
-import { ControlDatabase, type CommandRecord, type ConversationListCursor, type EnrollmentTokenRecord, type GlobalSettingsRecord, type MessageListCursor, type WorkspaceRecord } from "./database.js";
+import { ControlDatabase, type AttachmentRecord, type CommandRecord, type ConversationListCursor, type ConversationRecord, type EnrollmentTokenRecord, type GlobalSettingsRecord, type MessageListCursor, type WorkspaceRecord } from "./database.js";
 import { UiEventBus } from "./event-bus.js";
 import {
   ADMIN_SESSION_IDLE_MS,
@@ -60,6 +61,7 @@ const taskCenterPolicy = { limit: 200, replyPreviewCharacters: 120, readRetentio
 const workspaceFileMaxBytes = 8 * 1024 * 1024;
 const workspaceFileCacheMaxBytes = 64 * 1024 * 1024;
 const workspaceFileLifetimeMs = 5 * 60 * 1000;
+const runtimeRemovedMessage = "此运行时已在控制中心移除。恢复接入后，使用原有配置重新启动即可。";
 
 interface WorkspaceFileCacheEntry {
   id: string;
@@ -515,6 +517,33 @@ function normalizedAttachmentName(value: string): string {
   return path.basename(value).replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 180) || "附件";
 }
 
+function attachmentDescriptor(attachment: AttachmentRecord): AttachmentDescriptor {
+  return {
+    id: attachment.id,
+    name: attachment.name,
+    mediaType: attachment.mediaType,
+    size: attachment.size,
+    sha256: attachment.sha256!,
+    downloadToken: attachment.downloadToken,
+  };
+}
+
+function previousConversationAttachments(conversation: ConversationRecord, prompt: string, currentIds: string[], at: string): {
+  previousAttachments?: AttachmentDescriptor[];
+} {
+  if (!connections.hasCapability(conversation.nodeId, ATTACHMENT_CONTEXT_CAPABILITY)) return {};
+  const promptLower = prompt.toLowerCase();
+  const named: AttachmentRecord[] = [];
+  const recent: AttachmentRecord[] = [];
+  for (const attachment of database.listConversationAttachments(conversation.id).reverse()) {
+    if (attachment.status !== "consumed" || !attachment.sha256 || attachment.expiresAt <= at || currentIds.includes(attachment.id)) continue;
+    (promptLower.includes(attachment.name.toLowerCase()) ? named : recent).push(attachment);
+  }
+  // Keep the prompt and any cache refills bounded, preferring files named in the new message.
+  const previousAttachments = [...named, ...recent].slice(0, 10).map(attachmentDescriptor);
+  return previousAttachments.length ? { previousAttachments } : {};
+}
+
 function prepareAttachments(ids: unknown, messageClientId: string): { ids: string[]; descriptors: AttachmentDescriptor[]; error?: string } {
   if (ids === undefined || ids === null) return { ids: [], descriptors: [] };
   if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string" || !id.trim())) {
@@ -532,14 +561,7 @@ function prepareAttachments(ids: unknown, messageClientId: string): { ids: strin
   }
   return {
     ids: uniqueIds,
-    descriptors: records.map((record) => ({
-      id: record.id,
-      name: record.name,
-      mediaType: record.mediaType,
-      size: record.size,
-      sha256: record.sha256!,
-      downloadToken: record.downloadToken,
-    })),
+    descriptors: records.map(attachmentDescriptor),
   };
 }
 
@@ -582,6 +604,12 @@ function processDurableMessage(nodeId: string, message: AgentDurableMessage): vo
 
   const receivedAt = now();
   const payload = message.payload;
+  // A restored runtime can still have undelivered messages for purged conversations.
+  if ("conversationId" in payload && payload.conversationId && !database.ownsConversation(nodeId, payload.conversationId)) {
+    database.recordDelivery(nodeId, message.bootId, message.sequence, receivedAt);
+    connections.send(nodeId, { type: "control.deliveryAck", bootId: message.bootId, sequence: message.sequence });
+    return;
+  }
   let shouldDispatchPending = false;
   database.transaction(() => {
     switch (payload.type) {
@@ -857,6 +885,11 @@ app.get("/agent/connect", { websocket: true }, (socket: WebSocket, request) => {
           socket.close(4403, "Credential does not belong to this node");
           return;
         }
+        if (database.isRuntimeRemoved(message.node.id)) {
+          socket.send(JSON.stringify({ type: "control.error", code: "runtime_removed", message: runtimeRemovedMessage }));
+          socket.close(4401, "Runtime removed");
+          return;
+        }
         if (message.protocolVersion !== CONTROL_PROTOCOL_VERSION) {
           socket.send(JSON.stringify({
             type: "control.error",
@@ -937,7 +970,13 @@ app.get("/agent/connect", { websocket: true }, (socket: WebSocket, request) => {
   });
 });
 
-app.get("/api/nodes", async () => ({ data: database.listNodes() }));
+app.get("/api/nodes", async () => {
+  const nodes = database.listNodes(true);
+  return {
+    data: nodes.filter((node) => !node.runtimeRemovedAt),
+    removedRuntimes: nodes.filter((node) => node.runtimeRemovedAt),
+  };
+});
 
 app.patch<{ Params: { id: string }; Body: { name?: string | null } }>("/api/nodes/:id", async (request, reply) => {
   if (!("name" in (request.body ?? {}))) return reply.code(400).send({ error: "节点名称不能为空" });
@@ -965,8 +1004,36 @@ app.post<{ Params: { id: string } }>("/api/nodes/:id/access/revoke", async (requ
   return { revoked };
 });
 
+app.post<{ Params: { id: string }; Body: { keepHistory?: unknown } }>("/api/nodes/:id/runtime/remove", async (request, reply) => {
+  const { id } = request.params;
+  const keepHistory = request.body?.keepHistory;
+  if (keepHistory !== undefined && typeof keepHistory !== "boolean") {
+    return reply.code(400).send({ error: "保留会话历史必须选择是或否" });
+  }
+  const result = database.removeRuntime(id, keepHistory !== false, now());
+  if (result.status === "missing") return reply.code(404).send({ error: "运行时不存在" });
+  if (result.status !== "removed") return reply.code(409).send({ error: "该运行时还有任务正在运行、排队或恢复。请先结束任务或等待恢复完成。" });
+
+  connections.send(id, { type: "control.error", code: "runtime_removed", message: runtimeRemovedMessage });
+  connections.close(id, 4401, "Runtime removed");
+  for (const attachment of result.expiredAttachments) cleanExpiredAttachment(attachment);
+  publish("node.runtime-removed", id);
+  return reply.code(204).send();
+});
+
+app.post<{ Params: { id: string } }>("/api/nodes/:id/runtime/restore", async (request, reply) => {
+  const node = database.listNodes(true).find((entry) => entry.id === request.params.id);
+  if (!node) return reply.code(404).send({ error: "运行时不存在" });
+  if (node.accessMode === "revoked") return reply.code(409).send({ error: "整台机器的接入已撤销，请先重新注册机器" });
+  if (node.runtimeRemovedAt) {
+    database.restoreRuntime(node.id, now());
+    publish("node.runtime-restored", node.id);
+  }
+  return reply.code(204).send();
+});
+
 app.delete<{ Params: { id: string }; Body: { confirmName?: string } }>("/api/nodes/:id", async (request, reply) => {
-  const node = database.listNodes().find((candidate) => candidate.id === request.params.id);
+  const node = database.listNodes(true).find((candidate) => candidate.id === request.params.id);
   if (!node) return reply.code(404).send({ error: "节点不存在或已被删除" });
   if (request.body?.confirmName?.trim() !== node.name) {
     return reply.code(400).send({ error: "输入的节点名称不一致，未删除" });
@@ -1707,6 +1774,7 @@ app.post<{
     ...(effort ? { effort } : {}),
     ...(connections.hasCapability(conversation.nodeId, FAST_MODE_CAPABILITY) ? { fastMode } : {}),
     ...(preparedAttachments.descriptors.length ? { attachments: preparedAttachments.descriptors } : {}),
+    ...previousConversationAttachments(conversation, prompt, preparedAttachments.ids, createdAt),
   };
   database.transaction(() => {
     database.createRun(runRecord);
@@ -1794,14 +1862,7 @@ app.post<{ Params: { id: string }; Body: { allowWorkspaceConcurrency?: boolean }
   if (attachments.length !== attachmentIds.length || attachments.some((attachment) => !attachment.sha256)) {
     return reply.code(409).send({ error: "原任务的附件已不可用，无法重新执行" });
   }
-  const attachmentDescriptors: AttachmentDescriptor[] = attachments.map((attachment) => ({
-    id: attachment.id,
-    name: attachment.name,
-    mediaType: attachment.mediaType,
-    size: attachment.size,
-    sha256: attachment.sha256!,
-    downloadToken: attachment.downloadToken,
-  }));
+  const attachmentDescriptors = attachments.map(attachmentDescriptor);
   const createdAt = now();
   const runId = randomUUID();
   const fastMode = sourceRun.fastMode ?? false;
@@ -1839,6 +1900,7 @@ app.post<{ Params: { id: string }; Body: { allowWorkspaceConcurrency?: boolean }
     ...(sourceRun.effort ? { effort: sourceRun.effort as ReasoningEffort } : {}),
     ...(connections.hasCapability(conversation.nodeId, FAST_MODE_CAPABILITY) ? { fastMode } : {}),
     ...(attachmentDescriptors.length ? { attachments: attachmentDescriptors } : {}),
+    ...previousConversationAttachments(conversation, sourceRun.prompt, attachmentIds, createdAt),
   };
   database.transaction(() => {
     database.createRun(runRecord);
@@ -1903,6 +1965,7 @@ app.post<{ Params: { id: string }; Body: { prompt?: string; clientRequestId?: st
     turnId: run.remoteTurnId,
     prompt,
     ...(preparedAttachments.descriptors.length ? { attachments: preparedAttachments.descriptors } : {}),
+    ...previousConversationAttachments(conversation, prompt, preparedAttachments.ids, createdAt),
   };
   const command = database.transaction(() => {
     const createdCommand = database.createCommand(`steer:${clientRequestId}`, conversation.nodeId, controlCommand, createdAt);
@@ -2081,8 +2144,35 @@ app.post<{
 
 app.get<{ Params: { id: string } }>("/api/attachments/:id", async (request, reply) => {
   const attachment = database.getAttachment(request.params.id);
-  if (!attachment) return reply.code(404).send({ error: "附件不存在或已被清理" });
+  if (!attachment || attachment.expiresAt <= now()) return reply.code(404).send({ error: "附件不存在或已被清理" });
   return { attachment };
+});
+
+app.get<{ Params: { id: string; attachmentId: string } }>("/api/conversations/:id/attachments/:attachmentId/content", async (request, reply) => {
+  const attachment = database.getAttachment(request.params.attachmentId);
+  if (!attachment || attachment.conversationId !== request.params.id || attachment.status !== "consumed") {
+    return reply.code(404).send({ error: "附件不存在或已过期" });
+  }
+  if (attachment.expiresAt <= now()) return reply.code(410).send({ error: "附件已过期" });
+
+  const filePath = path.join(config.attachmentDirectory, attachment.storageKey);
+  let file: number;
+  try {
+    file = openSync(filePath, "r");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return reply.code(404).send({ error: "附件文件已丢失或已过期" });
+    throw error;
+  }
+  const encodedName = encodeURIComponent(attachment.name.replace(/[\uD800-\uDFFF]/gu, "�"))
+    .replace(/[!'()*]/gu, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
+  return reply
+    .header("Cache-Control", "private, no-store")
+    .header("X-Content-Type-Options", "nosniff")
+    .header("Content-Security-Policy", "sandbox; default-src 'none'")
+    .header("Content-Disposition", `attachment; filename*=UTF-8''${encodedName}`)
+    .header("Content-Length", String(attachment.size))
+    .type("application/octet-stream")
+    .send(createReadStream(filePath, { fd: file }));
 });
 
 app.put<{ Params: { id: string; offset: string }; Body: Buffer }>("/api/attachments/:id/chunks/:offset", async (request, reply) => {
@@ -2146,7 +2236,7 @@ app.delete<{ Params: { id: string } }>("/api/attachments/:id", async (request, r
 app.get<{ Params: { id: string }; Querystring: { token?: string } }>("/agent/attachments/:id", async (request, reply) => {
   const attachment = database.getAttachment(request.params.id);
   const downloadToken = bearerToken(request) || request.query.token || "";
-  if (!attachment || !downloadToken || !safeTokenEqual(downloadToken, attachment.downloadToken)) {
+  if (!attachment || attachment.expiresAt <= now() || !downloadToken || !safeTokenEqual(downloadToken, attachment.downloadToken)) {
     return reply.code(404).send({ error: "附件不存在或已被清理" });
   }
   if (!["ready", "consumed"].includes(attachment.status)) return reply.code(409).send({ error: "附件尚未准备完成" });
@@ -2209,12 +2299,22 @@ const staleTimer = setInterval(() => {
   }
 }, Math.min(config.offlineAfterMs, 15_000));
 
+function cleanExpiredAttachment(attachment: Pick<AttachmentRecord, "id" | "storageKey">): void {
+  try {
+    unlinkSync(path.join(config.attachmentDirectory, attachment.storageKey));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      app.log.warn({ err: error, attachmentId: attachment.id }, "Unable to remove expired attachment file");
+      return;
+    }
+  }
+  database.deleteAttachment(attachment.id);
+}
+
 function cleanupExpiringResources(): void {
   const currentTime = now();
   for (const attachment of database.listExpiredAttachments(currentTime)) {
-    const filePath = path.join(config.attachmentDirectory, attachment.storageKey);
-    if (existsSync(filePath)) unlinkSync(filePath);
-    database.deleteAttachment(attachment.id);
+    cleanExpiredAttachment(attachment);
   }
   database.cleanupEnrollmentTokens(currentTime);
   for (const [remote, attempt] of loginAttempts) {

@@ -2,10 +2,13 @@ import { useEffect, useState } from 'react';
 import { toolInfo, type ToolInfo } from './node-tools-api';
 import { ToolIcon } from './node-tools-ui';
 
-/** Opens a terminal tab, in the workspace when one is given (Agents without support use their default directory). */
-export function openNodeTerminal(nodeId: string, workspaceId?: string | null): void {
+function openNodeTool(nodeId: string, tool: 'terminal' | 'files', workspaceId?: string | null): void {
   const query = workspaceId ? `?${new URLSearchParams({ workspace: workspaceId })}` : '';
-  window.open(`/nodes/${encodeURIComponent(nodeId)}/terminal${query}`, '_blank', 'noopener');
+  window.open(`/nodes/${encodeURIComponent(nodeId)}/${tool}${query}`, '_blank', 'noopener');
+}
+
+export function openNodeTerminal(nodeId: string, workspaceId?: string | null): void {
+  openNodeTool(nodeId, 'terminal', workspaceId);
 }
 
 export function NodeToolButtons({ nodeId, online, workspace }: { nodeId: string; online: boolean; workspace?: { id: string; name: string } | null }) {
@@ -20,7 +23,9 @@ export function NodeToolButtons({ nodeId, online, workspace }: { nodeId: string;
   const terminalTitle = hint || (workspace ? `在工作空间“${workspace.name}”中打开独立终端` : '打开独立终端标签页');
   return <div className="node-tool-buttons" role="group" aria-label="节点工具">
     <button type="button" disabled={!online || !info?.terminal} title={terminalTitle} onClick={() => openNodeTerminal(nodeId, workspace?.id)}><ToolIcon name="terminal" /><span>新开终端</span></button>
-    <button type="button" disabled={!online || !info?.files} title={hint || '打开独立文件管理标签页'} onClick={() => window.open(`/nodes/${encodeURIComponent(nodeId)}/files`, '_blank', 'noopener')}><ToolIcon name="folder" /><span>节点文件</span></button>
+    <button type="button" disabled={!online || !info?.files}
+      title={hint || (workspace ? `打开工作空间“${workspace.name}”的文件` : '打开独立文件管理标签页')}
+      onClick={() => openNodeTool(nodeId, 'files', workspace?.id)}><ToolIcon name="folder" /><span>节点文件</span></button>
     {hint ? <small>{hint}</small> : workspace && info?.terminal && <small title={workspace.name}>终端将在“{workspace.name}”中打开{info.terminalWorkspace ? '' : '（需升级 Agent）'}</small>}
   </div>;
 }

@@ -26,11 +26,13 @@ describe("Agent workspace configuration", () => {
     process.env.INIT_CWD = initialDirectory;
     process.env.AGENT_WORKSPACES = JSON.stringify([{ id: "project-a", name: "Project A", path: initialDirectory }]);
     delete process.env.MAX_CONCURRENT_RUNS;
+    delete process.env.AGENT_ATTACHMENT_CACHE_RETENTION_DAYS;
     const configured = loadConfig(["codex", "--yolo", "--codex-proxy-only"]);
     expect(configured.runtime).toBe("codex");
     expect(configured.yolo).toBe(true);
     expect(configured.codexProxyOnly).toBe(true);
     expect(configured.maxConcurrentRuns).toBe(5);
+    expect(configured.attachmentCacheRetentionDays).toBe(30);
     expect(configured.workspaces[0]).toMatchObject({
       id: "project-a",
       path: initialDirectory,
@@ -48,6 +50,24 @@ describe("Agent workspace configuration", () => {
     const afterMovingAgent = loadConfig(["codex"]);
     expect(afterMovingAgent.workspaces[0]?.path).toBe(nextDirectory);
     expect(afterMovingAgent.workspaces[0]?.id).not.toBe("project-a");
+  });
+
+  it("accepts whole days for the attachment cache and rejects an invalid value at startup", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "controller-center-agent-cache-config-"));
+    directories.push(root);
+    const dataDirectory = path.join(root, "data");
+    process.env.AGENT_DATA_DIR = dataDirectory;
+    process.env.INIT_CWD = root;
+
+    for (const invalid of ["0", "-1", "1.5", "30 days"]) {
+      process.env.AGENT_ATTACHMENT_CACHE_RETENTION_DAYS = invalid;
+      expect(() => loadConfig(["codex"])).toThrow("AGENT_ATTACHMENT_CACHE_RETENTION_DAYS 必须是正整数");
+      expect(existsSync(dataDirectory)).toBe(false);
+    }
+
+    process.env.AGENT_ATTACHMENT_CACHE_RETENTION_DAYS = "45";
+    expect(loadConfig(["codex"]).attachmentCacheRetentionDays).toBe(45);
+    expect(loadConfig(["claude"]).attachmentCacheRetentionDays).toBe(45);
   });
 
   it("uses the enrolled server and node credential when environment overrides are absent", () => {

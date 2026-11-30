@@ -1,6 +1,6 @@
 # Agent 客户端命令与配置
 
-本文档对应 Agent `v0.3.29`，适用于 Linux 和 macOS 上直接运行的 Node Agent。v0.3.23 起日常运行必须写明运行时 `codex` 或 `claude`，没有默认值；Claude 运行时见[第 5 节](#5-claude-code-运行时)。Controller Center 与 Agent 独立发布，只有 Agent 运行代码、安装内容或协议兼容性变化时才需要升级 Agent。客户端包含首次注册和日常运行两个独立命令；除共同支持的 `--codex-proxy-only` 外，应按各自的参数表使用。
+本文档对应 Agent `v0.3.31`，适用于 Linux 和 macOS 上直接运行的 Node Agent。v0.3.23 起日常运行必须写明运行时 `codex` 或 `claude`，没有默认值；Claude 运行时见[第 5 节](#5-claude-code-运行时)。Controller Center 与 Agent 独立发布，只有 Agent 运行代码、安装内容或协议兼容性变化时才需要升级 Agent。客户端包含首次注册和日常运行两个独立命令；除共同支持的 `--codex-proxy-only` 外，应按各自的参数表使用。
 
 `AGENT_DATA_DIR` 不是必填项，省略时使用当前用户的 `~/.controller-center-agent`。它保存节点 ID、注册凭证、可靠队列和附件缓存，必须在注册与后续启动之间保持不变。它不决定 Codex 工作空间：Agent 的启动目录才是默认工作空间。正式使用不建议把状态默认放到当前目录，否则从不同项目启动时可能产生不同节点身份；隔离测试时可以显式指定当前目录下的绝对路径，例如先执行 `export AGENT_DATA_DIR="$PWD/test-data"`。
 
@@ -26,6 +26,10 @@ sudo mv "$cc_agent_directory" /opt/controller-center-agent
 源码仓库执行 `npm run build` 时会自动生成 `artifacts/controller-center-agent-v<版本>-<系统架构>.tar.gz`；只构建客户端包可执行 `npm run package:agent`。常规构建只生成当前构建机目标的包，并在打包后实际启动 PTY 与调整尺寸。正式 macOS 发布需在 macOS 验证；Linux 包也需要匹配 libc。`BUILD-INFO.json` 记录构建目标、Node.js 与 glibc 版本。下载页同时展示 SHA-256，可在节点上用 `sha256sum`（Linux）或 `shasum -a 256`（macOS）核对。
 
 每次新包成功生成后自动清理同一输出目录的其他版本安装包与源码归档，保留当前 Agent 版本和上一个版本（便于回退）的各系统/架构包；构建失败不删除原包。已有包可执行 `npm run clean:agent-packages` 清理，未生成当前版本安装包时会拒绝清理。`AGENT_PACKAGE_OUTPUT_DIR` 可指定独立输出目录，清理不会跨目录。
+
+v0.3.31 将节点本地附件缓存的默认保留期延长至 30 天，可通过 `AGENT_ATTACHMENT_CACHE_RETENTION_DAYS` 按天配置。Agent 启动时和运行期间每 24 小时检查一次，按文件最后修改时间清理。对话中的服务器附件继续按 7 天保留。
+
+v0.3.30 将普通附件的文件名和节点路径传给运行时，供任务读取。配套 Control Plane 为后续轮次提供同一会话中仍在七天保留期内的附件，每轮最多十个历史附件，优先选择消息中点名的文件。节点缓存被清理后会重新下载。历史附件能力通过 `attachment_context_v1` 协商，协议仍为 v5。
 
 v0.3.29 补强 Claude 进程清理与会话互斥：由兼容/后台定时器结束轮次时也安排 CLI 退出超时保护；关闭运行时会中止已完成但仍未退出的进程；等待旧进程超时后拒绝启动下一轮或删除会话，并保留原进程的退出等待链；删除期间禁止新任务/压缩，压缩前异步检查后再次核对会话占用。SDK 仍为 `0.3.318`，协议仍为 v5，Codex 执行逻辑未改。
 
@@ -178,6 +182,7 @@ npm run agent:enroll -- \
 | `AGENT_NAME` | 当前主机名 | Agent 报告的节点原始名称；Web 中的显示名称可单独修改。 |
 | `AGENT_ID` | `AGENT_DATA_DIR/identity.json` 中的稳定 ID | 高级覆盖项，主要用于测试或迁移。已注册后不要随意修改，否则会与节点绑定凭证不一致。 |
 | `AGENT_DATA_DIR` | `~/.controller-center-agent` | 保存节点 ID、注册连接、可靠队列、附件缓存、按运行时 CLI 版本保存 24 小时的模型目录缓存，以及 Claude 运行时的会话登记 `claude-threads.json`。生产环境建议使用绝对路径。 |
+| `AGENT_ATTACHMENT_CACHE_RETENTION_DAYS` | `30` | 节点本地附件保留天数，须为正整数。调整后重启对应 Agent 生效。 |
 
 ### 3.2 运行时与任务
 

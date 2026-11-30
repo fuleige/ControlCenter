@@ -204,8 +204,12 @@ export function streamUrl(after?: number): string {
   return url.toString();
 }
 
+export function listNodeInventory(): Promise<{ data: NodeRecord[]; removedRuntimes?: NodeRecord[] }> {
+  return api("/api/nodes");
+}
+
 export async function listNodes(): Promise<NodeRecord[]> {
-  return (await api<{ data: NodeRecord[] }>("/api/nodes")).data;
+  return (await listNodeInventory()).data;
 }
 
 export async function updateNodeName(nodeId: string, name: string): Promise<NodeRecord> {
@@ -217,6 +221,17 @@ export async function updateNodeName(nodeId: string, name: string): Promise<Node
 
 export async function revokeNodeAccess(nodeId: string): Promise<void> {
   await api(`/api/nodes/${encodeURIComponent(nodeId)}/access/revoke`, { method: "POST" });
+}
+
+export async function removeNodeRuntime(nodeId: string, keepHistory: boolean): Promise<void> {
+  await api(`/api/nodes/${encodeURIComponent(nodeId)}/runtime/remove`, {
+    method: "POST",
+    body: JSON.stringify({ keepHistory }),
+  });
+}
+
+export async function restoreNodeRuntime(nodeId: string): Promise<void> {
+  await api(`/api/nodes/${encodeURIComponent(nodeId)}/runtime/restore`, { method: "POST" });
 }
 
 /** Revokes the node and deletes all of its records; the server re-checks the typed name. */
@@ -354,12 +369,11 @@ export async function getWorkspaceFile(fileId: string): Promise<WorkspaceFileDes
   return (await api<{ file: WorkspaceFileDescriptor }>(`/api/workspace-files/${encodeURIComponent(fileId)}`)).file;
 }
 
-export async function fetchWorkspaceFileContent(file: WorkspaceFileDescriptor): Promise<Blob> {
-  const requestPath = `/api/workspace-files/${encodeURIComponent(file.id)}/content`;
+async function fetchFileContent(requestPath: string, signal?: AbortSignal): Promise<Blob> {
   const method = "GET";
   let response: Response;
   try {
-    response = await fetch(`${API_URL}${requestPath}`, { credentials: "include" });
+    response = await fetch(`${API_URL}${requestPath}`, { credentials: "include", signal });
   } catch (cause) {
     throw new ApiError(cause instanceof Error && cause.message ? cause.message : "网络请求失败", {
       kind: "network",
@@ -381,6 +395,14 @@ export async function fetchWorkspaceFileContent(file: WorkspaceFileDescriptor): 
     });
   }
   return response.blob();
+}
+
+export function fetchWorkspaceFileContent(file: WorkspaceFileDescriptor): Promise<Blob> {
+  return fetchFileContent(`/api/workspace-files/${encodeURIComponent(file.id)}/content`);
+}
+
+export function fetchChatAttachmentContent(conversationId: string, attachmentId: string, signal: AbortSignal): Promise<Blob> {
+  return fetchFileContent(`/api/conversations/${encodeURIComponent(conversationId)}/attachments/${encodeURIComponent(attachmentId)}/content`, signal);
 }
 
 export async function createConversation(input: {

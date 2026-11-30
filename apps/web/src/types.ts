@@ -45,6 +45,7 @@ export interface NodeRecord {
   activeRuns: number;
   status: "online" | "offline";
   accessMode?: "enrolled" | "revoked" | "legacy";
+  runtimeRemovedAt?: string | null;
   lastSeenAt: string;
   /** When the current Agent connection started; null while offline. */
   connectedAt?: string | null;

@@ -3,7 +3,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import type { Terminal as XtermTerminal } from '@xterm/xterm';
 import { NODE_FILE_CHUNK_BYTES, NODE_FILE_MAX_BYTES, DirectConnectionError, type NodeDirectory, type NodeFileTaskView, type NodeUploadTarget, type NodeToolEvent, type NodeFileTransport } from '@controller-center/protocol';
-import { API_URL, api, formatErrorMessage } from './api';
+import { API_URL, ApiError, api, formatErrorMessage } from './api';
 import { createFilePage, FilePageApi, socketUrl, toolInfo, retryable, delay } from './node-tools-api';
 import { ToolIcon, TransferPanel, FileConfirmDialog, transferFinished, progressBytes, sizeText, type TransferRow } from './node-tools-ui';
 import './node-tools.css';
@@ -11,34 +11,38 @@ import { BrowserDirectFiles, canSaveDirect, filePickers, localIdentity, saveRela
 import type { DirectDiagnosticReport } from './direct-diagnostics';
 import { DirectDiagnosticsPanel } from './DirectDiagnosticsPanel';
 import { FileTransferAction, type DirectAvailability } from './FileTransferAction';
+import type { NodeRecord, Workspace } from './types';
 
 export default function NodeToolsPage({ nodeId, mode }: { nodeId: string; mode: 'terminal' | 'files' }) {
   const [name, setName] = useState(nodeId); const [error, setError] = useState(''); const [ready, setReady] = useState(false);
-  // Terminals opened from a conversation start in its workspace.
   const [workspaceId] = useState(() => new URLSearchParams(window.location.search).get('workspace')?.trim() || null);
   const [workspaceSupported, setWorkspaceSupported] = useState(false);
+  const [fileWorkspace, setFileWorkspace] = useState<Workspace | null>(null);
   useEffect(() => {
     let active = true;
-    void Promise.all([toolInfo(nodeId), api<{ data: Array<{ id: string; name: string }> }>('/api/nodes')]).then(([info, nodes]) => {
+    void Promise.all([toolInfo(nodeId), api<{ data: Array<Pick<NodeRecord, 'id' | 'name' | 'workspaces'>> }>('/api/nodes')]).then(([info, nodes]) => {
       if (!active) return;
-      setName(nodes.data.find((node) => node.id === nodeId)?.name || nodeId);
+      const node = nodes.data.find((candidate) => candidate.id === nodeId);
+      setName(node?.name || nodeId);
+      setFileWorkspace(node?.workspaces?.find((workspace) => workspace.id === workspaceId) ?? null);
       if (!info.online) setError('节点当前离线，请在节点上线后重新打开');
       else if (!info[mode === 'terminal' ? 'terminal' : 'files']) setError('需升级 Agent 才能使用此功能');
       else { setWorkspaceSupported(Boolean(info.terminalWorkspace)); setReady(true); }
     }).catch((reason) => { if (active) setError(formatErrorMessage(reason, '读取节点')); });
     return () => { active = false; };
-  }, [nodeId, mode]);
+  }, [nodeId, mode, workspaceId]);
   return <main className={`node-tools-page ${mode === 'terminal' ? 'terminal-page' : 'files-page'}`}>
     {error ? <section className="node-tools-route-message"><ToolIcon name={mode === 'terminal' ? 'terminal' : 'folder'} /><h1>{name} · {mode === 'terminal' ? '终端' : '节点文件'}</h1><p role="alert" className="node-tools-error">{error}</p><div><button type="button" className="node-tool-button" onClick={() => window.location.assign('/')}><ToolIcon name="back" />返回控制中心</button><button type="button" className="node-tool-button node-tool-button-primary" onClick={() => window.location.reload()}>重新打开</button></div></section>
-      : !ready ? <section className="node-tools-route-message"><p role="status">正在连接节点…</p></section> : mode === 'terminal' ? <TerminalPage nodeId={nodeId} name={name} workspaceId={workspaceSupported ? workspaceId : null} workspaceUnsupported={Boolean(workspaceId) && !workspaceSupported} /> : <FilesPage nodeId={nodeId} name={name} />}
+      : !ready ? <section className="node-tools-route-message"><p role="status">正在连接节点…</p></section> : mode === 'terminal' ? <TerminalPage nodeId={nodeId} name={name} workspaceId={workspaceSupported ? workspaceId : null} workspaceUnsupported={Boolean(workspaceId) && !workspaceSupported} /> : <FilesPage nodeId={nodeId} name={name} workspace={fileWorkspace} workspaceRequested={Boolean(workspaceId)} />}
   </main>;
 }
-function clipboardFailureReason(reason: unknown): string {
+function clipboardFailureReason(reason: unknown, operation: 'readText' | 'writeText'): string {
+  const action = operation === 'readText' ? '粘贴' : '复制';
   if (!window.isSecureContext) return '当前页面不是安全环境，请使用 HTTPS 打开';
-  if (!navigator.clipboard?.writeText) return '当前页面无法访问剪贴板接口';
-  if (!document.hasFocus()) return '页面未处于前台，请切回终端后重新选择';
-  if (reason instanceof Error && reason.name === 'NotAllowedError') return '浏览器未允许写入剪贴板，请检查网站的剪贴板权限';
-  if (reason instanceof Error && reason.name === 'AbortError') return '复制操作被取消，请重新选择';
+  if (!navigator.clipboard?.[operation]) return '当前页面无法访问剪贴板接口';
+  if (!document.hasFocus()) return `页面未处于前台，请切回终端后${action === '复制' ? '重新选择' : '重试'}`;
+  if (reason instanceof Error && reason.name === 'NotAllowedError') return `浏览器未允许${operation === 'readText' ? '读取' : '写入'}剪贴板，请检查网站的剪贴板权限`;
+  if (reason instanceof Error && reason.name === 'AbortError') return `${action}操作被取消，请${action === '复制' ? '重新选择' : '重试'}`;
   const detail = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : '';
   return detail.trim().slice(0, 180) || '浏览器未提供具体错误原因';
 }
@@ -135,9 +139,10 @@ function TerminalPage({ nodeId, name, workspaceId, workspaceUnsupported }: { nod
     let active = true; let dispose: (() => void) | null = null;
     void Promise.all([import('@xterm/xterm'), import('@xterm/addon-fit'), import('@xterm/xterm/css/xterm.css')]).then(([{ Terminal }, { FitAddon }]) => {
       if (!active || terminalEnded.current || !container.current) return;
-      const terminal = new Terminal({ cursorBlink: true, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: 14, scrollback: 3000,
+      const screen = container.current;
+      const terminal = new Terminal({ cursorBlink: true, rightClickSelectsWord: false, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: 14, scrollback: 3000,
         theme: { background: '#101318', foreground: '#e6edf3' } });
-      const fit = new FitAddon(); terminal.loadAddon(fit); terminal.open(container.current); fit.fit(); terminal.focus();
+      const fit = new FitAddon(); terminal.loadAddon(fit); terminal.open(screen); fit.fit(); terminal.focus();
       terminalInstance.current = terminal;
       const socket = new WebSocket(socketUrl(`/api/node-tools/nodes/${encodeURIComponent(nodeId)}/terminal`)); connection.current = socket;
       let opened = false;
@@ -179,12 +184,32 @@ function TerminalPage({ nodeId, name, workspaceId, workspaceUnsupported }: { nod
           await navigator.clipboard.writeText(text);
           notice = { success: true, message: '复制成功' };
         } catch (reason) {
-          notice = { success: false, message: `复制失败：${clipboardFailureReason(reason)}。可使用右键菜单复制。` };
+          notice = { success: false, message: `复制失败：${clipboardFailureReason(reason, 'writeText')}。可使用 Shift + 右键菜单复制。` };
         }
         if (active && requestId === copyRequestId) setCopyNotice({ ...notice, anchor });
       });
+      let pastePending = false;
+      const pasteFromClipboard = async (event: MouseEvent) => {
+        if (event.shiftKey || event.button !== 2 || !opened || terminalEnded.current || !navigator.clipboard?.readText) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (pastePending) return;
+        pastePending = true;
+        const anchor = { x: event.clientX, y: event.clientY };
+        try {
+          const text = await navigator.clipboard.readText();
+          if (!text || !active || !opened || terminalEnded.current || socket.readyState !== WebSocket.OPEN) return;
+          terminal.focus();
+          terminal.paste(text);
+        } catch (reason) {
+          if (active && opened && !terminalEnded.current) setCopyNotice({ success: false, anchor, message: `粘贴失败：${clipboardFailureReason(reason, 'readText')}。可使用系统粘贴快捷键。` });
+        } finally {
+          pastePending = false;
+        }
+      };
+      screen.addEventListener('contextmenu', pasteFromClipboard, true);
       const resize = new ResizeObserver(() => { try { fit.fit(); if (opened && !terminalEnded.current) send({ action: 'resize', cols: terminal.cols, rows: terminal.rows }); } catch { /* disposed */ } });
-      resize.observe(container.current);
+      resize.observe(screen);
       const close = () => { fullscreenRequestId.current++; keyboard?.unlock(); send({ action: 'close' }); socket.close(); };
       const confirmLeaving = (event: BeforeUnloadEvent) => {
         if (!opened || terminalEnded.current) return;
@@ -192,7 +217,7 @@ function TerminalPage({ nodeId, name, workspaceId, workspaceUnsupported }: { nod
       };
       window.addEventListener('beforeunload', confirmLeaving);
       window.addEventListener('pagehide', close);
-      dispose = () => { window.removeEventListener('beforeunload', confirmLeaving); window.removeEventListener('pagehide', close); close(); resize.disconnect(); input.dispose(); selection.dispose(); terminal.dispose(); terminalInstance.current = null; connection.current = null; };
+      dispose = () => { screen.removeEventListener('contextmenu', pasteFromClipboard, true); window.removeEventListener('beforeunload', confirmLeaving); window.removeEventListener('pagehide', close); close(); resize.disconnect(); input.dispose(); selection.dispose(); terminal.dispose(); terminalInstance.current = null; connection.current = null; };
     }).catch((reason) => { if (active) finishTerminal(formatErrorMessage(reason, '加载终端')); });
     return () => { active = false; dispose?.(); };
   }, [nodeId, keyboard, workspaceId]);
@@ -200,7 +225,7 @@ function TerminalPage({ nodeId, name, workspaceId, workspaceUnsupported }: { nod
     <div className="node-terminal-identity"><ToolIcon name="terminal" /><h1 title={name}>{name}</h1>{user && <span className="node-terminal-user" title="Agent 系统用户">{user}</span>}{cwd && <span className="node-terminal-cwd" title={`启动目录：${cwd}`}><bdi dir="ltr">{cwd}</bdi></span>}</div>
     <span role="status" title={status} data-state={ended ? 'ended' : status === '已连接' ? 'online' : 'connecting'} className={`node-tool-connection ${ended ? 'node-tool-ended' : ''}`}><i aria-hidden="true" />{status}</span>
     <div className="node-terminal-controls">
-      <details className="node-tool-info"><summary aria-label="终端信息" title="启动目录与使用说明"><ToolIcon name="info" /></summary><div className="node-tool-info-popover"><strong>终端信息</strong><dl><dt>系统用户</dt><dd>{user || '等待节点确认'}</dd><dt>启动目录</dt><dd>{cwd || '等待节点确认'}</dd></dl><p>遇到快捷键与浏览器冲突时，请使用 Google Chrome（谷歌浏览器），并点击本页面的“全屏”按钮。全屏后，Ctrl+W、Esc 优先交给终端。</p><p>终端运行期间，关闭标签页、刷新或跳转会要求浏览器确认；选择取消后可继续使用终端。</p><p>关闭、刷新或断线后终端结束，无法接回；请先保存编辑内容。终端使用上述系统用户的正常 Shell 权限。</p></div></details>
+      <details className="node-tool-info"><summary aria-label="终端信息" title="启动目录与使用说明"><ToolIcon name="info" /></summary><div className="node-tool-info-popover"><strong>终端信息</strong><dl><dt>系统用户</dt><dd>{user || '等待节点确认'}</dd><dt>启动目录</dt><dd>{cwd || '等待节点确认'}</dd></dl><p>右键粘贴剪贴板文本，Shift + 右键打开浏览器菜单。</p><p>遇到快捷键与浏览器冲突时，请使用 Google Chrome（谷歌浏览器），并点击本页面的“全屏”按钮。全屏后，Ctrl+W、Esc 优先交给终端。</p><p>终端运行期间，关闭标签页、刷新或跳转会要求浏览器确认；选择取消后可继续使用终端。</p><p>关闭、刷新或断线后终端结束，无法接回；请先保存编辑内容。终端使用上述系统用户的正常 Shell 权限。</p></div></details>
       <button type="button" className="node-tool-button node-tool-button-ghost" aria-label={fullscreen ? '退出全屏' : '全屏'} onClick={() => void toggleFullscreen()}><ToolIcon name={fullscreen ? 'collapse' : 'expand'} /><span>{fullscreen ? '退出全屏' : '全屏'}</span></button>
       {ended ? <button type="button" className="node-tool-button" onClick={() => window.location.reload()}><ToolIcon name="terminal" />新开终端</button> : <button type="button" className="node-tool-button node-tool-button-ghost node-tool-button-danger" aria-label="关闭终端" onClick={closeTerminal}><ToolIcon name="close" /><span>关闭</span></button>}
     </div>
@@ -221,11 +246,12 @@ interface DownloadItem { path: string; name: string; size: number; handle?: Loca
 interface DownloadBatch { items: DownloadItem[]; directory: LocalDirectoryHandle; existing: Map<string, string> }
 const doneStates = new Set(['completed', 'failed', 'cancelled']);
 const phaseText: Record<NodeFileTaskView['phase'], string> = { 'browser-upload': '正在上传到服务器', 'node-upload': '正在写入节点', 'node-download': '正在准备下载', verifying: '正在校验文件', committing: '正在提交节点文件', ready: '准备完成', completed: '已上传到节点' };
-function FilesPage({ nodeId, name }: { nodeId: string; name: string }) {
+function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: string; name: string; workspace: Workspace | null; workspaceRequested: boolean }) {
   const [client, setClient] = useState<FilePageApi | null>(null); const [connectionStatus, setConnectionStatus] = useState('正在建立文件页面…');
   const [directory, setDirectory] = useState<NodeDirectory | null>(null); const [pathInput, setPathInput] = useState(''); const [loading, setLoading] = useState(false);
   const currentDirectory = useRef<NodeDirectory | null>(null); const refreshTimer = useRef<number | null>(null);
   const [error, setError] = useState(''); const [rows, setRows] = useState<Row[]>([]); const rowsRef = useRef<Row[]>([]);
+  const [workspaceNotice, setWorkspaceNotice] = useState(workspaceRequested && !workspace ? '该工作空间不存在，已打开节点默认目录。' : '');
   const [batch, setBatch] = useState<UploadBatch | null>(null); const [busy, setBusy] = useState(false); const [selected, setSelected] = useState<Set<string>>(new Set());
   const direct = useRef<BrowserDirectFiles | null>(null); const [directReady, setDirectReady] = useState(false); const [directStatus, setDirectStatus] = useState('正在检查节点直连能力…');
   const [directReport, setDirectReport] = useState<DirectDiagnosticReport | null>(null);
@@ -298,12 +324,20 @@ function FilesPage({ nodeId, name }: { nodeId: string; name: string }) {
     if (!manualMode.current.upload) { const mode = directReady ? 'direct' : 'relay'; setUploadMode(mode); uploadChoice.current = mode; }
     if (!manualMode.current.download) setDownloadMode(directReady && canSaveDirect(selected.size > 1) ? 'direct' : 'relay');
   }, [directReady, selected.size]);
-  const browse = useCallback(async (target: string, cursor = 0, preserveSelection = false) => {
+  const browse = useCallback(async (target: string, cursor = 0, preserveSelection = false, defaultOnFailure = false) => {
     if (!client) return;
     const revision = ++listRevision.current; setLoading(true); setError('');
     try {
       const previousDirectory = currentDirectory.current;
-      let result = await client.list(target, cursor);
+      let result;
+      try {
+        result = await client.list(target, cursor);
+      } catch (reason) {
+        if (!defaultOnFailure || !(reason instanceof ApiError) || reason.status !== 400) throw reason;
+        if (!alive.current || revision !== listRevision.current) return;
+        result = await client.list('');
+        if (alive.current && revision === listRevision.current) setWorkspaceNotice(`无法打开工作空间“${workspace?.name}”，已打开节点默认目录。${reason.message}`);
+      }
       while (preserveSelection && !cursor && previousDirectory?.path === result.directory.path && result.directory.entries.length < previousDirectory.entries.length && result.directory.nextCursor !== null) {
         if (!alive.current || revision !== listRevision.current) return;
         const nextCursor = result.directory.nextCursor;
@@ -318,8 +352,8 @@ function FilesPage({ nodeId, name }: { nodeId: string; name: string }) {
       if (!cursor) setSelected(old => preserveSelection ? new Set(result.directory.entries.filter(entry => old.has(entry.path)).map(entry => entry.path)) : new Set());
     } catch (reason) { if (alive.current && revision === listRevision.current) setError(formatErrorMessage(reason, '浏览目录')); }
     finally { if (alive.current && revision === listRevision.current) setLoading(false); }
-  }, [client]);
-  useEffect(() => { if (client) void browse(''); }, [client, browse]);
+  }, [client, workspace?.name]);
+  useEffect(() => { if (client) void browse(workspace?.path ?? '', 0, false, Boolean(workspace)); }, [client, browse, workspace]);
   function scheduleDirectoryRefresh(target: string) {
     if (currentDirectory.current?.path !== target) return;
     if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current);
@@ -601,6 +635,7 @@ function FilesPage({ nodeId, name }: { nodeId: string; name: string }) {
           <input hidden multiple type="file" ref={fileInput} onChange={(event) => { const files = Array.from(event.target.files || []); event.target.value = ''; void chooseUploads(files); }} />
         </header>
         {error && <p role="alert" className="node-tools-error node-files-error">{error}</p>}
+        {directory && workspaceNotice && <p className="node-files-error" role="status">{workspaceNotice}</p>}
         <div className="node-files-list" aria-busy={loading}><table><thead><tr><th className="node-file-check"><input type="checkbox" aria-label="全选当前目录文件" title="全选当前目录文件" checked={allSelected} disabled={!selectable.length} ref={element => { if (element) element.indeterminate = selected.size > 0 && !allSelected; }} onChange={event => setSelected(event.target.checked ? new Set(selectable.map(entry => entry.path)) : new Set())} /></th><th>名称</th><th className="node-file-type">类型</th><th className="node-file-size">大小</th><th className="node-file-date">修改时间</th></tr></thead><tbody>
           {entries.map(entry => <tr key={entry.path} aria-selected={selected.has(entry.path)} onClick={event => { if (!(event.target as HTMLElement).closest('button, input') && (entry.type === 'file' || entry.linkType === 'file')) toggleSelected(entry.path); }}><td className="node-file-check">{(entry.type === 'file' || entry.linkType === 'file') && <input type="checkbox" aria-label={`选择 ${entry.name}`} checked={selected.has(entry.path)} onChange={() => toggleSelected(entry.path)} />}</td>
             <td><div className="node-file-name"><ToolIcon name={entry.type === 'directory' || entry.linkType === 'directory' ? 'folder' : 'file'} />{entry.type === 'directory' || entry.linkType === 'directory' ? <button type="button" className="node-tool-text-button" title={entry.path} onClick={() => void browse(entry.path)}>{entry.name}{entry.type === 'symlink' ? ' ↗' : ''}</button> : entry.type === 'file' || entry.linkType === 'file' ? <button type="button" className="node-tool-text-button" title={entry.path} onClick={() => toggleSelected(entry.path)}>{entry.name}{entry.type === 'symlink' ? ' ↗' : ''}</button> : <span title={entry.path}>{entry.name}</span>}</div></td>

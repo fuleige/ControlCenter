@@ -832,6 +832,33 @@ describe("ControlDatabase", () => {
     expect(database.machineIdOf("node-1-claude")).toBe("node-1");
     expect(database.machineNodeIds("node-1")).toEqual(["node-1", "node-1-claude"]);
 
+    const claudeNodeId = "node-1-claude";
+    const claudeConversationId = "node-1-claude-conversation";
+    const shared = database.createWebWorkspace({ id: "shared", nodeId: "node-1", name: "Shared", path: "/shared", now: at });
+    database.createAttachment({
+      id: "claude-file", conversationId: claudeConversationId, messageClientId: "claude-message", name: "file.txt", mediaType: "text/plain",
+      size: 4, receivedSize: 4, sha256: "test", status: "consumed", storageKey: "claude-file.bin", downloadToken: "token",
+      expiresAt: "2026-11-06T08:00:00.000Z", createdAt: at,
+    });
+    expect(database.removeRuntime("node-1", true, at)).toEqual({ status: "busy" });
+    expect(database.removeRuntime(claudeNodeId, true, at)).toEqual({ status: "removed", expiredAttachments: [] });
+    expect(database.isRuntimeRemoved(claudeNodeId)).toBe(true);
+    expect(database.listNodes().map((node) => node.id)).not.toContain(claudeNodeId);
+    expect(database.listNodes(true).find((node) => node.id === claudeNodeId)).toMatchObject({ status: "offline", runtimeRemovedAt: at });
+    expect(database.listConversationPage({ limit: 20 }).data.map((conversation) => conversation.id)).not.toContain(claudeConversationId);
+    expect(database.getConversation(claudeConversationId)).not.toBeNull();
+    expect(database.getAttachment("claude-file")?.conversationId).toBe(claudeConversationId);
+    database.restoreRuntime(claudeNodeId, at);
+    expect(database.isRuntimeRemoved(claudeNodeId)).toBe(false);
+    expect(database.listConversationPage({ limit: 20 }).data.map((conversation) => conversation.id)).toContain(claudeConversationId);
+    expect(database.removeRuntime(claudeNodeId, false, at)).toEqual({ status: "removed", expiredAttachments: [{ id: "claude-file", storageKey: "claude-file.bin" }] });
+    expect(database.getConversation(claudeConversationId)).toBeNull();
+    expect(database.getAttachment("claude-file")).toMatchObject({ conversationId: null, expiresAt: at });
+    expect(database.getConversation("node-1-conversation")).not.toBeNull();
+    expect(database.getNodeCredential("node-1-credential")).toMatchObject({ revokedAt: null });
+    expect(database.getWorkspace("node-1", shared.id)?.path).toBe("/shared");
+    expect(database.listNodes().find((node) => node.id === "node-1")?.status).toBe("online");
+
     expect(database.countActiveMachineRuns("node-1")).toBe(1);
     expect(database.deleteMachine("node-1")).toEqual({ nodeIds: ["node-1", "node-1-claude"], attachmentStorageKeys: ["node-1-attachment.bin"] });
     expect(database.deleteMachine("node-1")).toEqual({ nodeIds: [], attachmentStorageKeys: [] });

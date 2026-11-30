@@ -21,6 +21,7 @@ export interface AgentConfig {
   codexBinary: string;
   claudeBinary: string;
   maxConcurrentRuns: number;
+  attachmentCacheRetentionDays: number;
   networkAccess: boolean;
   yolo: boolean;
   codexProxyOnly: boolean;
@@ -160,6 +161,10 @@ export function runtimeFromArgs(argv: string[]): AgentRuntime {
 export function loadConfig(argv: string[] = process.argv.slice(2)): AgentConfig {
   // Validate the runtime choice before creating any node state.
   const runtime = runtimeFromArgs(argv);
+  const attachmentCacheRetentionDays = Number(process.env.AGENT_ATTACHMENT_CACHE_RETENTION_DAYS?.trim() || "30");
+  if (!Number.isSafeInteger(attachmentCacheRetentionDays) || attachmentCacheRetentionDays < 1) {
+    throw new Error("AGENT_ATTACHMENT_CACHE_RETENTION_DAYS 必须是正整数，单位为天");
+  }
   const dataDirectory = agentDataDirectory();
   mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
   chmodSync(dataDirectory, 0o700);
@@ -183,6 +188,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): AgentConfig 
     codexBinary: process.env.CODEX_BIN ?? "codex",
     claudeBinary: process.env.CLAUDE_BIN ?? "claude",
     maxConcurrentRuns: integerEnv("MAX_CONCURRENT_RUNS", 5),
+    attachmentCacheRetentionDays,
     networkAccess: process.env.AGENT_NETWORK_ACCESS === "true",
     yolo: argv.includes("--yolo"),
     codexProxyOnly: codexProxyOnlyFromArgv(argv),

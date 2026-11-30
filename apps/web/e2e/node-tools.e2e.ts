@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { writeFile, readFile, readdir, open, mkdtemp, rm } from 'node:fs/promises';
+import { writeFile, readFile, readdir, open, mkdtemp, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -21,6 +21,56 @@ async function installLocalPickers(page: import('@playwright/test').Page) {
     target.showDirectoryPicker = async () => navigator.storage.getDirectory();
   });
 }
+test('节点文件优先打开所选工作空间，目录失效时回退到默认目录', async ({ page }) => {
+  const defaultPath = await realpath(harness.directory);
+  const project = await mkdtemp(path.join(defaultPath, 'project-'));
+  await writeFile(path.join(project, '项目附件.txt'), 'workspace file');
+  await page.route('**/api/nodes', route => route.fulfill({ json: { data: [{ id: 'node', name: '测试节点', workspaces: [
+    { id: 'project', name: '项目 A', path: project },
+    { id: 'missing', name: '失效项目', path: path.join(defaultPath, 'missing') },
+  ] }] } }));
+
+  const pathInput = page.getByRole('textbox', { name: '节点目录路径' });
+  await page.goto(`${harness.origin}/nodes/node/files?workspace=project`);
+  await expect(pathInput).toHaveValue(project);
+  await expect(page.getByRole('button', { name: '项目附件.txt' })).toBeVisible();
+
+  await page.goto(`${harness.origin}/nodes/node/files?workspace=missing`);
+  await expect(pathInput).toHaveValue(defaultPath);
+  await expect(page.getByText('无法打开工作空间“失效项目”', { exact: false })).toBeVisible();
+
+  await page.goto(`${harness.origin}/nodes/node/files?workspace=deleted`);
+  await expect(pathInput).toHaveValue(defaultPath);
+  await expect(page.getByText('该工作空间不存在，已打开节点默认目录。')).toBeVisible();
+});
+
+test('终端右键粘贴且不额外发送回车，Shift 右键保留浏览器菜单', async ({ context, page }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: harness.origin });
+  const inputs: string[] = [];
+  page.on('websocket', socket => socket.on('framesent', ({ payload }) => {
+    const frame = JSON.parse(payload.toString());
+    if (frame.action === 'input') inputs.push(frame.data);
+  }));
+  await page.goto(`${harness.origin}/nodes/node/terminal`);
+  await expect(page.getByRole('status')).toHaveText('已连接');
+  const screen = page.locator('.xterm-screen');
+  const command = 'printf "CC_PASTE_%s\\n" OK';
+  await page.evaluate(text => navigator.clipboard.writeText(text), command);
+  await screen.click({ button: 'right' });
+  await expect.poll(() => inputs.length).toBe(1);
+  expect(inputs[0]).toContain(command);
+  expect(inputs[0]).not.toMatch(/[\r\n]/u);
+  await page.keyboard.press('Enter');
+  await expect.poll(() => harness.events.filter(event => event.action === 'terminal.output').map(event => event.data).join('')).toContain('CC_PASTE_OK\r\n');
+
+  const count = inputs.length;
+  await screen.dispatchEvent('contextmenu', { button: 2, shiftKey: true });
+  await page.evaluate(() => { navigator.clipboard.readText = async () => { throw new DOMException('denied', 'NotAllowedError'); }; });
+  await screen.click({ button: 'right' });
+  await expect(page.locator('.node-terminal-copy-toast')).toContainText('粘贴失败：浏览器未允许读取剪贴板');
+  expect(inputs).toHaveLength(count);
+});
+
 test('直连 STUN 默认候选地址传递给网页', async () => {
   const response = await harness.request('/api/node-tools/nodes/node/pages', { method: 'POST' });
   expect((await response.json() as { stunUrls: string[] }).stunUrls).toEqual([...DEFAULT_NODE_FILES_STUN_URLS]);
