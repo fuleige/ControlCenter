@@ -123,6 +123,8 @@ $$
 
 [打开本地报告](/home/ubuntu/documents/report.md) · [打开脚本](/home/ubuntu/documents/task.py) · [访问外部文档](https://example.com/docs)
 
+![生成的封面](/home/ubuntu/documents/preview.png)
+
 定位引用：/home/ubuntu/documents/task.py:2, 以及 ${"`"}/home/ubuntu/documents/task.py:3,${"`"}。
 
 ${"补充说明：流式内容到达时保持在底部；用户主动向上阅读后停止自动跟随。\n\n".repeat(14)}`;
@@ -226,7 +228,7 @@ async function mockControlCenter(page: Page, options: {
       }
       const tsv = request.path === "data.tsv";
       const script = request.path === "/home/ubuntu/documents/task.py";
-      const image = request.path === "preview.png";
+      const image = request.path === "preview.png" || request.path === "/home/ubuntu/documents/preview.png";
       const html = request.path === "/home/ubuntu/documents/interactive.html";
       const stylesheet = request.path === "theme.css";
       const htmlScript = request.path === "page.js";
@@ -970,11 +972,21 @@ test("对话本地链接由当前 Agent 读取并在新标签页支持相对 TSV
 
   await filePanel.getByRole("button", { name: "折叠文件侧边栏" }).click();
   await page.evaluate(() => { window.open = () => null; });
-  await page.getByRole("link", { name: "打开本地报告" }).click();
-  const chatError = page.locator(".timeline .run-error");
-  await expect(chatError).toContainText("浏览器阻止了文件预览标签页");
-  await chatError.getByRole("button", { name: "关闭任务错误提示" }).click();
-  await expect(chatError).toHaveCount(0);
+  const imageLink = page.getByRole("link", { name: "查看 Agent 图片：生成的封面" });
+  await expect(imageLink).toHaveAttribute("href", /^\/workspace-files\/opening\?/u);
+  const imagePopupPromise = page.waitForEvent("popup");
+  await imageLink.click();
+  const imagePreview = await imagePopupPromise;
+  await expect(imagePreview).toHaveURL(/\/workspace-files\/workspace-file-image(?:[?#]|$)/u);
+  await expect(imagePreview.getByRole("img", { name: "preview.png" })).toBeVisible();
+  expect(await imagePreview.evaluate(() => window.opener === null)).toBe(true);
+  expect(workspaceFileRequests.findLast((request) => request.path === "/home/ubuntu/documents/preview.png")).toEqual({
+    path: "/home/ubuntu/documents/preview.png",
+  });
+  await expect(page.locator(".timeline .run-error")).toHaveCount(0);
+  const imageClosed = imagePreview.waitForEvent("close");
+  await imagePreview.getByRole("button", { name: "关闭文件预览" }).click();
+  await imageClosed;
 });
 
 test("HTML 文件使用全屏隔离网页并加载本地样式脚本图片", async ({ page }, testInfo) => {

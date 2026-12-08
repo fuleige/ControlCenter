@@ -788,21 +788,33 @@ class EmbeddedWorkspaceResourceLoader {
   }
 }
 
+interface WorkspaceFileContext {
+  conversationId: string;
+  baseFileId?: string;
+  baseDirectory?: string;
+}
+
+function WorkspaceFileLink({ path, fileContext, ...props }: Omit<ComponentPropsWithoutRef<"a">, "href"> & {
+  path: string;
+  fileContext: WorkspaceFileContext;
+}) {
+  return <a {...props} href={workspaceFileOpeningPath(path, fileContext)} target="_blank" rel="noreferrer noopener" />;
+}
+
 function LocalMarkdownImage({
   src,
   alt,
-  baseFileId,
+  fileContext,
   loadResource,
-  onOpen,
 }: {
   src: string;
   alt: string;
-  baseFileId?: string;
+  fileContext: WorkspaceFileContext;
   loadResource: (path: string, baseFileId?: string) => Promise<LoadedEmbeddedResource>;
-  onOpen?: (path: string, baseFileId?: string) => void;
 }) {
   const [resource, setResource] = useState<LoadedEmbeddedResource | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const { baseFileId } = fileContext;
 
   useEffect(() => {
     let active = true;
@@ -814,11 +826,11 @@ function LocalMarkdownImage({
     return () => { active = false; };
   }, [baseFileId, loadResource, src]);
 
-  if (error) return <button className="local-image-error" type="button" title={error} onClick={() => onOpen?.(src, baseFileId)}>图片加载失败：{alt || src}</button>;
+  if (error) return <WorkspaceFileLink className="local-image-error" title={error} path={src} fileContext={fileContext}>图片加载失败：{alt || src}</WorkspaceFileLink>;
   if (!resource) return <span className="local-image-loading"><span className="loading-spinner" />正在读取图片…</span>;
-  return <button className="local-image-preview" type="button" title="在新标签页打开图片" onClick={() => onOpen?.(src, baseFileId)}>
+  return <WorkspaceFileLink className="local-image-preview" title="在新标签页打开图片" path={src} fileContext={fileContext}>
     <img src={resource.objectUrl} alt={alt} loading="lazy" />
-  </button>;
+  </WorkspaceFileLink>;
 }
 
 const uriSchemePattern = /^([a-z][a-z\d+.-]*):/iu;
@@ -976,8 +988,7 @@ function remarkRenderedSourceLine(options?: { line?: number | null }) {
 
 interface MarkdownContentProps {
   children: string;
-  baseFileId?: string;
-  onOpenLocalPath?: (path: string, baseFileId?: string) => void;
+  fileContext?: WorkspaceFileContext;
   loadEmbeddedResource?: (path: string, baseFileId?: string) => Promise<LoadedEmbeddedResource>;
   showCodeLineNumbers?: boolean;
   highlightedLine?: number | null;
@@ -987,8 +998,7 @@ interface MarkdownContentProps {
 
 function MarkdownContent({
   children,
-  baseFileId,
-  onOpenLocalPath,
+  fileContext,
   loadEmbeddedResource,
   showCodeLineNumbers = false,
   highlightedLine = null,
@@ -1020,17 +1030,8 @@ function MarkdownContent({
           a: ({ href = "", children: linkChildren, node: _node, ...props }) => {
             if (!href || isUnsafeHref(href)) return <span>{linkChildren}</span>;
             if (href.startsWith("#")) return <a {...props} href={`#${markdownIdPrefix}${href.slice(1)}`}>{linkChildren}</a>;
-            if (isLocalWorkspaceHref(href) && onOpenLocalPath) {
-              return <a
-                {...props}
-                href={href}
-                target="_blank"
-                rel="noreferrer noopener"
-                onClick={(event) => {
-                  event.preventDefault();
-                  onOpenLocalPath(href, baseFileId);
-                }}
-              >{linkChildren}</a>;
+            if (fileContext && isLocalWorkspaceHref(href)) {
+              return <WorkspaceFileLink {...props} path={href} fileContext={fileContext}>{linkChildren}</WorkspaceFileLink>;
             }
             return <a {...props} href={href} target="_blank" rel="noreferrer noopener">{linkChildren}</a>;
           },
@@ -1041,38 +1042,22 @@ function MarkdownContent({
               && !reference.includes("\n")
               && isLocalWorkspaceHref(parsed.path)
               && (parsed.line !== null || strongInlineWorkspaceFilePath(parsed.path));
-            if (isInlineReference && onOpenLocalPath) {
+            if (isInlineReference && fileContext) {
               const location = parsed.line ? `，第 ${parsed.line} 行${parsed.column ? `第 ${parsed.column} 列` : ""}` : "";
-              return <a
+              return <WorkspaceFileLink
                 className="local-file-reference"
-                href={reference}
                 title={`打开 Agent 文件${location}`}
-                onClick={(event) => {
-                  event.preventDefault();
-                  onOpenLocalPath(reference, baseFileId);
-                }}
-              ><code {...props}>{codeChildren}</code></a>;
+                path={reference}
+                fileContext={fileContext}
+              ><code {...props}>{codeChildren}</code></WorkspaceFileLink>;
             }
             return <code {...props} className={className}>{codeChildren}</code>;
           },
           img: ({ src = "", alt = "", node: _node, ...props }) => {
             if (!src || isUnsafeHref(src)) return <span className="local-image-unavailable">图片地址不可用</span>;
-            if (isLocalWorkspaceHref(src) && loadEmbeddedResource) {
-              return <LocalMarkdownImage
-                src={src}
-                alt={alt}
-                baseFileId={baseFileId}
-                loadResource={loadEmbeddedResource}
-                onOpen={onOpenLocalPath}
-              />;
-            }
-            if (isLocalWorkspaceHref(src) && onOpenLocalPath) {
-              return <button
-                className="local-image-button"
-                type="button"
-                title={src}
-                onClick={() => onOpenLocalPath(src, baseFileId)}
-              >查看 Agent 图片：{alt || src}</button>;
+            if (fileContext && isLocalWorkspaceHref(src)) {
+              if (loadEmbeddedResource) return <LocalMarkdownImage src={src} alt={alt} fileContext={fileContext} loadResource={loadEmbeddedResource} />;
+              return <WorkspaceFileLink className="local-image-button" title={src} path={src} fileContext={fileContext}>查看 Agent 图片：{alt || src}</WorkspaceFileLink>;
             }
             return <img {...props} src={src} alt={alt} loading="lazy" referrerPolicy="no-referrer" />;
           },
@@ -1247,18 +1232,10 @@ function workspaceFilePreviewPath(file: WorkspaceFileDescriptor, location?: Pick
   return `/workspace-files/${encodeURIComponent(file.id)}${suffix}#${new URLSearchParams({ fullPath: file.path })}`;
 }
 
-function workspaceFileOpeningPath(conversationId: string, path: string, baseFileId?: string, baseDirectory?: string): string {
+function workspaceFileOpeningPath(path: string, { conversationId, baseFileId, baseDirectory }: WorkspaceFileContext): string {
   const parameters = new URLSearchParams({ conversationId, path });
   if (baseFileId) parameters.set("baseFileId", baseFileId);
   return `/workspace-files/opening?${parameters}#${new URLSearchParams({ fullPath: resolveWorkspaceFilePath(path, baseDirectory) })}`;
-}
-
-function openWorkspaceFileTab(conversationId: string, path: string, baseFileId?: string, baseDirectory?: string): boolean {
-  const openingUrl = new URL(workspaceFileOpeningPath(conversationId, path, baseFileId, baseDirectory), window.location.origin).toString();
-  const previewWindow = window.open(openingUrl, "_blank");
-  if (!previewWindow) return false;
-  previewWindow.opener = null;
-  return true;
 }
 
 interface WorkspaceFileOpenFailure {
@@ -1475,7 +1452,11 @@ async function prepareHtmlPreviewDocument(
     anchor.target = "_blank";
     anchor.rel = "noreferrer noopener";
     if (isLocalWorkspaceHref(href)) {
-      anchor.href = new URL(workspaceFileOpeningPath(file.conversationId, href, file.id, workspaceFileDirectory(file.path)), window.location.origin).toString();
+      anchor.href = new URL(workspaceFileOpeningPath(href, {
+        conversationId: file.conversationId,
+        baseFileId: file.id,
+        baseDirectory: workspaceFileDirectory(file.path),
+      }), window.location.origin).toString();
     }
   }
 
@@ -1577,7 +1558,6 @@ function WorkspaceFilePage({ fileId }: { fileId: string }) {
   const [preparedHtml, setPreparedHtml] = useState<string | null>(null);
   const [htmlError, setHtmlError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [linkOpenError, setLinkOpenError] = useState<string | null>(null);
   const embeddedResourceLoader = useMemo(
     () => file ? new EmbeddedWorkspaceResourceLoader(file.conversationId) : null,
     [file],
@@ -1629,16 +1609,6 @@ function WorkspaceFilePage({ fileId }: { fileId: string }) {
       if (createdObjectUrl) URL.revokeObjectURL(createdObjectUrl);
     };
   }, [fileId, pathStorageKey]);
-
-  const openNestedFile = useCallback((nestedPath: string, baseFileId?: string) => {
-    if (!file) return;
-    const baseDirectory = baseFileId ? workspaceFileDirectory(file.path) : undefined;
-    if (!openWorkspaceFileTab(file.conversationId, nestedPath, baseFileId, baseDirectory)) {
-      setLinkOpenError(`浏览器阻止了文件预览标签页，请允许本站打开新窗口后重试。文件路径：${resolveWorkspaceFilePath(nestedPath, baseDirectory)}`);
-      return;
-    }
-    setLinkOpenError(null);
-  }, [file]);
 
   const mediaType = file?.mediaType.split(";", 1)[0]?.toLowerCase() ?? "";
   const extension = file?.name.match(/\.([^.]+)$/u)?.[1]?.toLowerCase() ?? "";
@@ -1753,11 +1723,9 @@ function WorkspaceFilePage({ fileId }: { fileId: string }) {
               {!objectUrl && !error && <WorkspaceFileLoadingCard />}
               {error && <div className="workspace-file-error" role="alert">{error}</div>}
               {htmlError && <div className="workspace-file-error" role="alert">{htmlError}</div>}
-              {linkOpenError && <div className="workspace-file-link-error" role="alert">{linkOpenError}<button type="button" aria-label="关闭提示" onClick={() => setLinkOpenError(null)}>×</button></div>}
               {file && objectUrl && mediaType.startsWith("image/") && <img className="workspace-file-image" src={objectUrl} alt={file.name} />}
               {file && isMarkdown && textContent !== null && <MarkdownContent
-                baseFileId={file.id}
-                onOpenLocalPath={openNestedFile}
+                fileContext={{ conversationId: file.conversationId, baseFileId: file.id, baseDirectory: workspaceFileDirectory(file.path) }}
                 loadEmbeddedResource={loadEmbeddedResource}
                 renderedSourceLine={requestedLocation.line}
               >{textContent}</MarkdownContent>}
@@ -2286,13 +2254,13 @@ function TimelineCard({
   attachments,
   attachmentTime,
   onOpenAttachment,
-  onOpenLocalPath,
+  fileContext,
 }: {
   entry: TimelineEntry;
   attachments: ReadonlyMap<string, AttachmentRecord>;
   attachmentTime: number;
   onOpenAttachment: (attachment: AttachmentRecord) => void;
-  onOpenLocalPath?: (path: string, baseFileId?: string) => void;
+  fileContext?: WorkspaceFileContext;
 }) {
   return (
     <article className={`timeline-card timeline-${entry.kind}`} title={formatDate(entry.at)}>
@@ -2309,7 +2277,7 @@ function TimelineCard({
             <span className="message-attachment-label">附件已过期</span>
           </span>;
       })}</div>}
-      <MarkdownContent onOpenLocalPath={onOpenLocalPath}>{entry.content}</MarkdownContent>
+      <MarkdownContent fileContext={fileContext}>{entry.content}</MarkdownContent>
       {entry.kind === "agent" && entry.outputStats && <OutputSpeed stats={entry.outputStats} complete={entry.complete ?? true} />}
     </article>
   );
@@ -3430,23 +3398,21 @@ function openedFileTypeLabel(file: ConversationOpenedFile): string {
 
 function ConversationFileHistoryPanel({
   files,
-  baseDirectory,
+  fileContext,
   loading,
   error,
   deletingId,
   onClose,
   onAdd,
-  onOpen,
   onDelete,
 }: {
   files: ConversationOpenedFile[];
-  baseDirectory?: string;
+  fileContext: WorkspaceFileContext;
   loading: boolean;
   error: string | null;
   deletingId: string | null;
   onClose: () => void;
   onAdd: (path: string) => Promise<void>;
-  onOpen: (file: ConversationOpenedFile) => void;
   onDelete: (file: ConversationOpenedFile) => void;
 }) {
   const [addOpen, setAddOpen] = useState(false);
@@ -3514,7 +3480,7 @@ function ConversationFileHistoryPanel({
         <button type="submit" disabled={adding || !path.trim()}>{adding && <i aria-hidden="true" />}{adding ? "验证中" : "添加"}</button>
       </div>
       {addError
-        ? <><p role="alert">{addError}</p>{path.trim() && isLocalWorkspaceHref(path) && <WorkspaceFilePath path={resolveWorkspaceFilePath(path, baseDirectory)} />}</>
+        ? <><p role="alert">{addError}</p>{path.trim() && isLocalWorkspaceHref(path) && <WorkspaceFilePath path={resolveWorkspaceFilePath(path, fileContext.baseDirectory)} />}</>
         : <small>支持绝对路径；相对路径从当前会话工作空间解析</small>}
     </form>}
     {error && <div className="conversation-files-error" role="alert">{error}</div>}
@@ -3522,14 +3488,14 @@ function ConversationFileHistoryPanel({
       {loading && files.length === 0 && <div className="conversation-files-state"><span className="loading-spinner" />正在读取文件历史…</div>}
       {!loading && files.length === 0 && <div className="conversation-files-empty"><FilesIcon /><strong>还没有添加文件</strong><span>从对话中打开文件，或通过上方路径手动添加。</span></div>}
       {files.map((file) => <div className="conversation-file-row" key={file.id}>
-        <button className="conversation-file-open" type="button" onClick={() => onOpen(file)} title={file.path}>
+        <WorkspaceFileLink className="conversation-file-open" path={file.path} fileContext={fileContext} title={file.path}>
           <span className="conversation-file-kind">{openedFileTypeLabel(file)}</span>
           <span className="conversation-file-copy">
             <strong>{file.name}</strong>
             <code>{file.path}</code>
             <small><time dateTime={file.lastOpenedAt} title={new Date(file.lastOpenedAt).toLocaleString()}>{relativeTime(file.lastOpenedAt)}</time> · {formatFileSize(file.size)}</small>
           </span>
-        </button>
+        </WorkspaceFileLink>
         <button
           className="conversation-file-delete"
           type="button"
@@ -3875,13 +3841,6 @@ function ChatPanel({
     element.scrollTo({ top: element.scrollHeight, behavior: "auto" });
   }
 
-  function openAgentFile(path: string, baseFileId?: string): void {
-    if (!detail) return;
-    if (!openWorkspaceFileTab(detail.conversation.id, path, baseFileId, workspace?.path)) {
-      setError(`浏览器阻止了文件预览标签页，请允许本站打开新窗口后重试。文件路径：${resolveWorkspaceFilePath(path, workspace?.path)}`);
-    }
-  }
-
   async function addOpenedFile(path: string): Promise<void> {
     if (!conversationId) throw new Error("请先打开一个会话");
     const requestedConversationId = conversationId;
@@ -4195,6 +4154,7 @@ function ChatPanel({
       : "正在启动任务";
   const activeModelText = activeRun?.model || model || "本机默认模型";
   const activeEffortText = activeRun?.effort ? effortLabels[activeRun.effort] : "默认思考强度";
+  const fileContext = conversationId ? { conversationId, baseDirectory: workspace?.path } : undefined;
 
   return (
     <main className={`chat-pane ${isDraft ? "draft-state" : ""}`} aria-label={isDraft ? "新会话" : `对话：${conversation?.title ?? "正在加载"}`}>
@@ -4237,17 +4197,16 @@ function ChatPanel({
         aria-expanded={fileHistoryOpen}
         onClick={() => setFileHistoryOpen((current) => !current)}
       ><FilesIcon /><span>文件</span>{openedFiles.length > 0 && <b>{openedFiles.length > 99 ? "99+" : openedFiles.length}</b>}</button>}
-      {fileHistoryOpen && conversationId && <>
+      {fileHistoryOpen && fileContext && <>
         <button className="conversation-files-backdrop" type="button" aria-label="折叠文件侧边栏" onClick={() => setFileHistoryOpen(false)} />
         <ConversationFileHistoryPanel
           files={openedFiles}
-          baseDirectory={workspace?.path}
+          fileContext={fileContext}
           loading={fileHistoryLoading}
           error={fileHistoryError}
           deletingId={deletingFileId}
           onClose={() => setFileHistoryOpen(false)}
           onAdd={addOpenedFile}
-          onOpen={(file) => openAgentFile(file.path)}
           onDelete={(file) => void removeOpenedFile(file)}
         />
       </>}
@@ -4295,7 +4254,7 @@ function ChatPanel({
                 ref={timelineVirtualizer.measureElement}
                 style={{ transform: `translateY(${virtualRow.start}px)` }}
               >
-                <TimelineCard entry={entry} attachments={attachments} attachmentTime={attachmentTime} onOpenAttachment={setAttachmentPreview} onOpenLocalPath={openAgentFile} />
+                <TimelineCard entry={entry} attachments={attachments} attachmentTime={attachmentTime} onOpenAttachment={setAttachmentPreview} fileContext={fileContext} />
               </div>;
             })}
           </div>}
