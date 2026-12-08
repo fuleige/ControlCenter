@@ -1811,6 +1811,7 @@ test("后台运行会话的延迟刷新不会抢回当前会话", async ({ page 
 });
 
 test("在不同节点之间切换时恢复各自最后打开的会话", async ({ page }, testInfo) => {
+  let adjacentDetailDelay: Promise<void> | undefined;
   const secondNode = {
     ...node,
     id: "build-node",
@@ -1884,6 +1885,7 @@ test("在不同节点之间切换时恢复各自最后打开的会话", async ({
     } else if (url.pathname === `/api/conversations/${firstConversation.id}`) {
       await route.fulfill({ json: detailFor(firstConversation) });
     } else if (url.pathname === `/api/conversations/${adjacentConversation.id}`) {
+      await adjacentDetailDelay;
       await route.fulfill({ json: detailFor(adjacentConversation) });
     } else if (url.pathname === `/api/conversations/${secondConversation.id}`) {
       await route.fulfill({ json: detailFor(secondConversation) });
@@ -1910,35 +1912,68 @@ test("在不同节点之间切换时恢复各自最后打开的会话", async ({
 
   await page.goto("/");
   await expect(page.locator(".chat-title strong")).toHaveText(firstConversation.title);
+  const composer = page.locator(".composer textarea");
 
   if (testInfo.project.name === "desktop") {
     const modifier = (await page.evaluate(() => navigator.platform.includes("Mac"))) ? "Meta" : "Control";
     const shortcut = (arrow: string) => page.keyboard.press(`${modifier}+Shift+Arrow${arrow}`);
-    await page.locator(".conversation-card.selected").focus();
+    const search = page.getByRole("textbox", { name: "搜索会话" });
+    await composer.fill("节点 A 的草稿");
+    await composer.press("ArrowLeft");
+    await expect(composer).toHaveJSProperty("selectionStart", "节点 A 的草稿".length - 1);
+    await composer.selectText();
     await shortcut("Down");
     await expect(page.locator(".chat-title strong")).toHaveText(adjacentConversation.title);
-    await page.locator(".composer textarea").focus();
+    await expect(composer).toBeFocused();
+    await composer.dispatchEvent("compositionstart");
     await shortcut("Up");
     await expect(page.locator(".conversation-card.selected")).toContainText(adjacentConversation.title);
-    await page.locator(".conversation-card.selected").focus();
+    await composer.dispatchEvent("compositionend");
+    await search.focus();
+    await shortcut("Up");
+    await expect(page.locator(".conversation-card.selected")).toContainText(adjacentConversation.title);
+    await composer.focus();
     await shortcut("Up");
     await expect(page.locator(".chat-title strong")).toHaveText(firstConversation.title);
+    await expect(composer).toHaveValue("节点 A 的草稿");
+    await expect(composer).toBeFocused();
     await shortcut("Right");
     await expect(page.locator(".node-card.selected")).toContainText(secondNode.name);
+    await expect(page.getByRole("heading", { name: "开始一个新会话" })).toBeVisible();
+    await expect(composer).toBeFocused();
     await expect(page.getByRole("dialog", { name: "快速切换" })).toHaveCount(0);
     await shortcut("Left");
     await expect(page.locator(".chat-title strong")).toHaveText(firstConversation.title);
+    await expect(composer).toBeFocused();
+
+    await expect(page.locator(".conversation-card").filter({ hasText: adjacentConversation.title })).toBeVisible();
+    const delayedDetail = Promise.withResolvers<void>();
+    adjacentDetailDelay = delayedDetail.promise;
+    await shortcut("Down");
+    await expect(page.getByRole("heading", { name: "正在恢复会话" })).toBeVisible();
+    await search.focus();
+    delayedDetail.resolve();
+    await expect(page.locator(".chat-title strong")).toHaveText(adjacentConversation.title);
+    await expect(search).toBeFocused();
+    await composer.focus();
+    await shortcut("Up");
+    await expect(page.locator(".chat-title strong")).toHaveText(firstConversation.title);
+    await expect(composer).toBeFocused();
   }
 
   await switchNode(secondNode.name);
   await expect(page.getByRole("heading", { name: "开始一个新会话" })).toBeVisible();
+  if (testInfo.project.name === "desktop") await expect(composer).toBeFocused();
+  else await expect(composer).not.toBeFocused();
   const secondConversationCard = page.locator(".conversation-card").filter({ hasText: secondConversation.title });
   await expect(secondConversationCard).toBeVisible();
   await secondConversationCard.click();
   await expect(page.locator(".chat-title strong")).toHaveText(secondConversation.title);
+  await expect(composer).toBeFocused();
 
   await switchNode(node.name);
   await expect(page.locator(".chat-title strong")).toHaveText(firstConversation.title);
+  await expect(composer).toBeFocused();
   await switchNode(secondNode.name);
   await expect(page.locator(".chat-title strong")).toHaveText(secondConversation.title);
 
@@ -2143,7 +2178,7 @@ test("首条消息发送成功后新建会话不会恢复已发送的草稿", as
   await expect(composer).toHaveValue("");
 });
 
-test("加载和切换会话时保留各自未发送的输入草稿", async ({ page }) => {
+test("加载和切换会话时保留各自未发送的输入草稿", async ({ page }, testInfo) => {
   await mockControlCenter(page, { idleConversation: true });
   await page.addInitScript(() => {
     localStorage.setItem("controller-center:composer:qa-node:new", "尚未发送的新会话草稿");
@@ -2153,8 +2188,29 @@ test("加载和切换会话时保留各自未发送的输入草稿", async ({ pa
   await page.goto("/");
   const composer = page.locator(".composer textarea");
   await expect(composer).toHaveValue("历史会话里的未发送草稿");
-  await openNewChat(page);
+  if (testInfo.project.name === "desktop") {
+    const modifier = (await page.evaluate(() => navigator.platform.includes("Mac"))) ? "Meta" : "Control";
+    const shortcut = `${modifier}+Shift+Enter`;
+    const newButton = page.getByRole("button", { name: "新建会话" });
+    await expect(newButton).toHaveAttribute("aria-keyshortcuts", shortcut);
+    await composer.focus();
+    await composer.dispatchEvent("compositionstart");
+    await page.keyboard.press(shortcut);
+    await expect(page.locator(".chat-title strong")).toHaveText(conversation.title);
+    await composer.dispatchEvent("compositionend");
+    await page.keyboard.press(shortcut);
+    await expect(page.getByRole("heading", { name: "开始一个新会话" })).toBeVisible();
+    await expect(composer).toBeFocused();
+    const draftRequestId = await page.evaluate(() => sessionStorage.getItem("controller-center:draft-request"));
+    await newButton.focus();
+    await page.keyboard.press(shortcut);
+    await expect(composer).toBeFocused();
+    expect(await page.evaluate(() => sessionStorage.getItem("controller-center:draft-request"))).toBe(draftRequestId);
+  } else {
+    await openNewChat(page);
+  }
   await expect(composer).toHaveValue("尚未发送的新会话草稿");
+  await expect(composer).toBeFocused();
   await composer.fill("继续编辑的新会话草稿");
 
   const historyButton = page.locator(".mobile-chat-topbar").getByRole("button", { name: "打开历史会话" });
@@ -2165,6 +2221,7 @@ test("加载和切换会话时保留各自未发送的输入草稿", async ({ pa
 
   await openNewChat(page);
   await expect(composer).toHaveValue("继续编辑的新会话草稿");
+  await expect(composer).toBeFocused();
 });
 
 test("输入法选词回车不发送且普通回车发送完整中文消息", async ({ page }) => {
@@ -2189,6 +2246,7 @@ test("输入法选词回车不发送且普通回车发送完整中文消息", as
     })), properties)).toBe(true);
   }
   await composer.press("Shift+Enter");
+  await expect(composer).toHaveValue("输入法选词中的任务\n");
   expect(submissions).toHaveLength(0);
 
   await composer.fill("已经完成选词的中文任务");

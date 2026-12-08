@@ -13,6 +13,7 @@ import {
   type ComponentPropsWithoutRef,
   type FormEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { NodeToolButtons, openNodeTerminal } from "./NodeToolButtons";
 import { ToolIcon } from "./node-tools-ui";
@@ -139,6 +140,8 @@ const browserSessionStorageKey = "controller-center:browser-session";
 const quotaSnapshotsStorageKey = "controller-center:quota-snapshots";
 const navigationModifier = typeof navigator !== "undefined" && /Mac/u.test(navigator.platform) ? "Meta" : "Control";
 const navigationShortcut = navigationModifier === "Meta" ? "⌘ + Shift" : "Ctrl + Shift";
+const newConversationShortcut = `${navigationModifier}+Shift+Enter`;
+const newConversationShortcutLabel = `${navigationShortcut} + Enter`;
 const enrollmentRefreshIntervalMs = 10_000;
 const connectedSafetySyncIntervalMs = 60_000;
 const disconnectedFallbackSyncIntervalMs = 10_000;
@@ -148,6 +151,7 @@ export const conversationCacheLimit = 300;
 const recentMessagePageSize = 60;
 export const messageHistoryCacheLimit = 500;
 const timelineBottomThreshold = 96;
+const mobileLayoutMaxWidth = 840;
 
 function isTimelineAwayFromBottom(element: HTMLElement): boolean {
   return element.scrollHeight - element.scrollTop - element.clientHeight >= timelineBottomThreshold;
@@ -2122,7 +2126,7 @@ function ConversationPanel({
       <div className="pane-heading" title={`${navigationShortcut} + ↑ / ↓ 切换会话`}>
         <div><span>{node?.name ?? "选择节点"}</span>{node && <small><RuntimeIcon runtime={node.runtime} />{runtimeLabel(node)} · {total} 个{query || filter !== "all" ? "匹配" : "历史"}会话</small>}</div>
         <span className="history-rail-label" aria-hidden="true">历史会话</span>
-        <button className={`new-button ${node && !selectedId ? "active" : ""}`} disabled={!node} onClick={onNew} aria-label="新建会话" title="新建会话">＋</button>
+        <button className={`new-button ${node && !selectedId ? "active" : ""}`} disabled={!node} onClick={onNew} aria-label="新建会话" aria-keyshortcuts={newConversationShortcut} title={`新建会话（${newConversationShortcutLabel}）`}>＋</button>
       </div>
       {node && <div className="conversation-tools">
         <input value={query} onChange={(event) => onQueryChange(event.target.value)} placeholder="按会话名称搜索" aria-label="搜索会话" />
@@ -3554,6 +3558,8 @@ function ChatPanel({
   onWorkspaceChange,
   draftRequestId,
   isDraft,
+  composerFocusRequested,
+  composerFocusAllowed,
   onConversationStarted,
   settings,
 }: {
@@ -3572,6 +3578,8 @@ function ChatPanel({
   onWorkspaceChange: (workspace: { nodeId: string; workspaceId: string } | null) => void;
   draftRequestId: string;
   isDraft: boolean;
+  composerFocusRequested: RefObject<boolean>;
+  composerFocusAllowed: boolean;
   onConversationStarted: (conversation: Conversation, run: Run, draftRequestId: string) => void;
   settings: GlobalSettings;
 }) {
@@ -4133,6 +4141,25 @@ function ChatPanel({
     }
   }
 
+  const conversation = detail?.conversation ?? null;
+  const effectiveWorkspaceId = isDraft ? workspaceId : conversation?.workspaceId ?? workspaceId;
+  const workspace = node?.workspaces.find((item) => item.id === effectiveWorkspaceId);
+  const canCompose = node?.status === "online"
+    && Boolean(workspaceId)
+    && workspace?.status === "valid"
+    && !workspace.archivedAt
+    && (!isDraft || workspace.source !== "history")
+    && (isDraft || conversation?.status === "ready")
+    && !compactionActive
+    && (!activeRun || Boolean(activeRun.remoteTurnId) && ["running", "waiting_approval"].includes(activeRun.status));
+
+  useLayoutEffect(() => {
+    const input = promptElement.current;
+    if (!composerFocusRequested.current || !composerFocusAllowed || !canCompose || !input) return;
+    composerFocusRequested.current = false;
+    input.focus({ preventScroll: true });
+  }, [canCompose, composerFocusAllowed, composerFocusRequested]);
+
   if (!node) {
     return (
       <main className="chat-pane empty-state">
@@ -4159,17 +4186,6 @@ function ChatPanel({
     );
   }
 
-  const conversation = detail?.conversation ?? null;
-  const effectiveWorkspaceId = isDraft ? workspaceId : conversation?.workspaceId ?? workspaceId;
-  const workspace = node.workspaces.find((item) => item.id === effectiveWorkspaceId);
-  const canCompose = node.status === "online"
-    && Boolean(workspaceId)
-    && workspace?.status === "valid"
-    && !workspace.archivedAt
-    && (!isDraft || workspace.source !== "history")
-    && (isDraft || conversation?.status === "ready")
-    && !compactionActive
-    && (!activeRun || Boolean(activeRun.remoteTurnId) && ["running", "waiting_approval"].includes(activeRun.status));
   const activeStateText = activeRun?.status === "waiting_approval"
     ? "等待你的操作"
     : activeRun?.status === "recovering"
@@ -4204,7 +4220,7 @@ function ChatPanel({
         <button type="button" onClick={() => { setFileHistoryOpen(false); onOpenNodes(); }} aria-label="打开节点列表"><NodesIcon /><span>节点</span></button>
         <button type="button" onClick={() => { setFileHistoryOpen(false); onBack(); }} aria-label="打开历史会话"><HistoryIcon /><span>历史</span></button>
         <div><strong>{conversation?.title ?? "新会话"}</strong><small>{node.name} · <RuntimeIcon runtime={node.runtime} />{runtimeLabel(node)}</small></div>
-        <button type="button" onClick={() => { setFileHistoryOpen(false); onNew(); }} aria-label="新建会话"><span className="mobile-chat-new-mark">＋</span><span>新建</span></button>
+        <button type="button" onClick={() => { setFileHistoryOpen(false); onNew(); }} aria-label="新建会话" aria-keyshortcuts={newConversationShortcut}><span className="mobile-chat-new-mark">＋</span><span>新建</span></button>
         <button
           type="button"
           disabled={!conversationId}
@@ -4374,7 +4390,10 @@ function ChatPanel({
             if (images.length > 0) addFiles(images);
           }}
           onKeyDown={(event) => {
-            if (promptComposing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+            if (promptComposing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
+              event.stopPropagation();
+              return;
+            }
             if (event.key === "Enter" && !event.shiftKey) {
               event.preventDefault();
               event.currentTarget.form?.requestSubmit();
@@ -4507,7 +4526,7 @@ function visibleConversationId(context: {
   mobilePane: MobilePane;
 }): string | null {
   if (document.visibilityState !== "visible" || context.primaryView !== "workspace" || context.overlay !== null) return null;
-  if (window.innerWidth <= 840 && context.mobilePane !== "chat") return null;
+  if (window.innerWidth <= mobileLayoutMaxWidth && context.mobilePane !== "chat") return null;
   return context.selectedConversationId;
 }
 
@@ -4536,6 +4555,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(() => sessionStoredValue(selectedNodeStorageKey));
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(() => sessionStoredValue(selectedConversationStorageKey));
   const [draftRequestId, setDraftRequestId] = useState(() => sessionStoredValue(draftRequestStorageKey) ?? newDraftRequestId());
+  const composerFocusRequested = useRef(false);
   const [nodesCollapsed, setNodesCollapsed] = useState(() => storedBoolean(nodesCollapsedStorageKey));
   const [historyCollapsed, setHistoryCollapsed] = useState(() => selectedNodeId && !selectedConversationId
     ? false
@@ -4620,6 +4640,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
   }, []);
 
   const commitSelectedConversation = useCallback((conversationId: string | null) => {
+    composerFocusRequested.current = false;
     selectedConversationIdRef.current = conversationId;
     const nodeId = selectedNodeIdRef.current;
     if (nodeId) sessionStoreValue(nodeConversationStorageKey(nodeId), conversationId);
@@ -5229,16 +5250,32 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
     };
   }, [readConversation, refreshAll, refreshApprovals, refreshConversations, refreshDetail, refreshNodes, refreshSettings, refreshTasks]);
 
-  function beginNewConversation() {
+  const beginNewConversation = useCallback(() => {
     setChatOrigin("nodes");
     commitSelectedConversation(null);
     setDetail(null);
     commitDraftRequestId(newDraftRequestId());
     setPrimaryView("workspace");
     setMobilePane("chat");
-  }
+  }, [commitDraftRequestId, commitSelectedConversation]);
 
-  const selectNode = useCallback((node: NodeRecord) => {
+  const openNewConversation = useCallback(() => {
+    if (selectedConversationIdRef.current) {
+      beginNewConversation();
+    } else {
+      setChatOrigin("nodes");
+      setPrimaryView("workspace");
+      setMobilePane("chat");
+      const input = document.querySelector<HTMLTextAreaElement>(".composer textarea:enabled");
+      if (input && (mobilePane === "chat" || window.innerWidth > mobileLayoutMaxWidth)) {
+        input.focus({ preventScroll: true });
+        return;
+      }
+    }
+    composerFocusRequested.current = true;
+  }, [beginNewConversation, mobilePane]);
+
+  const selectNode = useCallback((node: NodeRecord, openChat = false) => {
     setChatOrigin("nodes");
     const nodeChanged = selectedNodeIdRef.current !== node.id;
     if (!nodeChanged) {
@@ -5259,11 +5296,12 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
     const rememberedConversationId = sessionStoredValue(nodeConversationStorageKey(node.id));
     commitSelectedNode(node.id);
     commitSelectedConversation(rememberedConversationId);
+    composerFocusRequested.current = true;
     setConversations([]);
     setDetail(null);
     commitDraftRequestId(newDraftRequestId());
     setPrimaryView("workspace");
-    if (rememberedConversationId) {
+    if (rememberedConversationId || openChat) {
       setMobilePane("chat");
     } else {
       setHistoryCollapsed(false);
@@ -5283,6 +5321,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
       setConversations([]);
     }
     commitSelectedConversation(conversation.id);
+    composerFocusRequested.current = true;
     setDetail(null);
     setPrimaryView("workspace");
     setMobilePane("chat");
@@ -5290,40 +5329,55 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
     void refreshDetail();
   }, [commitSelectedConversation, commitSelectedNode, refreshDetail]);
 
+  useEffect(() => {
+    // Loading a conversation can take long enough for the user to focus another control.
+    const cancelComposerFocus = () => { composerFocusRequested.current = false; };
+    document.addEventListener("focusin", cancelComposerFocus);
+    return () => document.removeEventListener("focusin", cancelComposerFocus);
+  }, []);
+
   const keyboardSelection = useRef<"node" | "conversation" | null>(null);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (primaryView !== "workspace" || overlay || event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) return;
+      if (primaryView !== "workspace" || overlay || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       const primaryModifier = navigationModifier === "Meta" ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
       if (!primaryModifier || !event.shiftKey || event.altKey) return;
+      const newConversation = event.key === "Enter";
       const horizontal = event.key === "ArrowLeft" || event.key === "ArrowRight";
       const vertical = event.key === "ArrowUp" || event.key === "ArrowDown";
-      if (!horizontal && !vertical) return;
+      if (!newConversation && !horizontal && !vertical) return;
       const target = event.target;
+      const inComposer = target instanceof HTMLTextAreaElement && target.matches(".composer textarea");
       if ((target instanceof HTMLElement && target.isContentEditable)
-        || (target instanceof Element && target.closest("input, textarea, select, [role='textbox'], [role='menu']"))
+        || (!inComposer && target instanceof Element && target.closest("input, textarea, select, [role='textbox'], [role='menu']"))
         || document.querySelector("[aria-modal='true']")) return;
 
+      if (newConversation) {
+        if (!selectedNode) return;
+        event.preventDefault();
+        if (!event.repeat) openNewConversation();
+        return;
+      }
+      if (event.repeat) return;
+      event.preventDefault();
       const forward = event.key === "ArrowRight" || event.key === "ArrowDown";
       if (horizontal) {
         const index = nodes.findIndex((node) => node.id === selectedNodeIdRef.current);
         const next = nodes[index === -1 ? (forward ? 0 : nodes.length - 1) : index + (forward ? 1 : -1)];
         if (!next) return;
-        event.preventDefault();
         keyboardSelection.current = "node";
-        selectNode(next);
+        selectNode(next, true);
       } else if (selectedNodeId === selectedNodeIdRef.current) {
         const index = conversations.findIndex((conversation) => conversation.id === selectedConversationIdRef.current);
         const next = conversations[index === -1 ? (forward ? 0 : conversations.length - 1) : index + (forward ? 1 : -1)];
         if (!next) return;
-        event.preventDefault();
         keyboardSelection.current = "conversation";
         selectConversation(next);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [conversations, nodes, overlay, primaryView, selectConversation, selectNode, selectedNodeId]);
+  }, [conversations, nodes, openNewConversation, overlay, primaryView, selectConversation, selectNode, selectedNode, selectedNodeId]);
 
   useEffect(() => {
     const kind = keyboardSelection.current;
@@ -5378,6 +5432,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
       setConversations([]);
     }
     commitSelectedConversation(entry.conversationId);
+    composerFocusRequested.current = true;
     setDetail(null);
     setMobilePane("chat");
     setChatOrigin("tasks");
@@ -5420,7 +5475,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
           pendingApprovals={pendingApprovals}
           selectedId={selectedConversationId}
           onSelect={selectConversation}
-          onNew={beginNewConversation}
+          onNew={openNewConversation}
           onDelete={removeConversation}
           onUpdate={changeConversation}
           onMarkUnread={async (conversation) => {
@@ -5483,11 +5538,13 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
           onReturnLatest={returnToLatestMessages}
           viewingHistoricalMessages={viewingHistoricalMessages}
           onBack={() => setMobilePane("conversations")}
-          onNew={beginNewConversation}
+          onNew={openNewConversation}
           onOpenNodes={() => setMobilePane("nodes")}
           onWorkspaceChange={setShownDraftWorkspace}
           draftRequestId={draftRequestId}
           isDraft={selectedConversationId === null}
+          composerFocusRequested={composerFocusRequested}
+          composerFocusAllowed={overlay === null && (mobilePane === "chat" || window.innerWidth > mobileLayoutMaxWidth)}
           onConversationStarted={conversationStarted}
           settings={settings}
         />}
