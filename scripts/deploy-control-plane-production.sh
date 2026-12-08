@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the Control Plane and (re)starts it as the systemd service
-# controller-center-control-plane, listening on 127.0.0.1:8787 behind Nginx.
+# controller-center-control-plane on the application host, listening on 127.0.0.1:8787.
 # Host-specific overrides (for example another domain) go to
 # /etc/controller-center/control-plane.env.
 set -euo pipefail
@@ -16,7 +16,7 @@ fi
 
 repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 service_name="controller-center-control-plane"
-unit_source="$repository_root/deploy/systemd/$service_name.service"
+unit_template="$repository_root/deploy/systemd/$service_name.service"
 unit_target="/etc/systemd/system/$service_name.service"
 environment_file="/etc/controller-center/control-plane.env"
 log_directory="/var/log/controller-center"
@@ -28,12 +28,6 @@ for required_command in curl node npm systemctl; do
     exit 1
   fi
 done
-
-# The unit hardcodes the checkout path; refuse to start another checkout's build.
-if ! grep -qx "WorkingDirectory=$repository_root" "$unit_source"; then
-  echo "$unit_source expects a different checkout than $repository_root." >&2
-  exit 1
-fi
 
 # The CORS check below must use the Origin the service actually runs with.
 public_origin="https://c.llmdev.cn"
@@ -50,6 +44,12 @@ npm run build -w @controller-center/control-plane
 install -d -m 0750 "$log_directory"
 install -d -m 0755 /etc/controller-center
 install -D -m 0644 deploy/logrotate/controller-center /etc/logrotate.d/controller-center
+
+unit_source="$(mktemp)"
+trap 'rm -f -- "$unit_source"' EXIT
+working_directory="${repository_root//%/%%}"
+unit_content="$(<"$unit_template")"
+printf '%s\n' "${unit_content/'WorkingDirectory=/opt/controller-center'/"WorkingDirectory=$working_directory"}" > "$unit_source"
 if ! cmp -s "$unit_source" "$unit_target"; then
   install -D -m 0644 "$unit_source" "$unit_target"
   systemctl daemon-reload

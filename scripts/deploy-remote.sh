@@ -13,8 +13,6 @@
 # artifacts/*.tar.gz is mirrored to the host.
 set -euo pipefail
 
-target="${CONTROLLER_CENTER_DEPLOY_HOST:-root@186.244.240.41}"
-remote_root="${CONTROLLER_CENTER_REMOTE_ROOT:-/root/codes/ControlerCenter}"
 component="${1:-all}"
 case "$component" in
   all|control-plane|web|sync) ;;
@@ -22,13 +20,32 @@ case "$component" in
 esac
 
 repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+local_config="$repository_root/.deploy-local/production.env"
+target="${CONTROLLER_CENTER_DEPLOY_HOST:-}"
+remote_root="${CONTROLLER_CENTER_REMOTE_ROOT:-}"
+if [[ ( -z "$target" || -z "$remote_root" ) && -f "$local_config" ]]; then
+  source "$local_config"
+  target="${target:-${CONTROLLER_CENTER_DEPLOY_HOST:-}}"
+  remote_root="${remote_root:-${CONTROLLER_CENTER_REMOTE_ROOT:-}}"
+fi
+if [[ -z "$target" || -z "$remote_root" ]]; then
+  echo "Set CONTROLLER_CENTER_DEPLOY_HOST and CONTROLLER_CENTER_REMOTE_ROOT in $local_config or export them before deploying." >&2
+  exit 2
+fi
+if [[ "$remote_root" != /* || "$remote_root" == / ]]; then
+  echo "CONTROLLER_CENTER_REMOTE_ROOT must be an absolute checkout directory below / on the application host." >&2
+  exit 2
+fi
+
 cd "$repository_root"
 
 echo "==> Syncing $repository_root to $target:$remote_root"
-ssh "$target" "install -d -m 0755 '$remote_root/artifacts'"
+quoted_remote_root="'${remote_root//\'/\'\\\'\'}'"
+ssh -- "$target" "install -d -m 0755 -- $quoted_remote_root/artifacts"
 # Excluded paths are also protected from --delete on the host.
-rsync -az --delete \
+rsync -azs --delete \
   --exclude='/.git/' \
+  --exclude='/.deploy-local/' \
   --exclude='/data/' \
   --exclude='/artifacts/' \
   --exclude='node_modules/' \
@@ -42,12 +59,12 @@ rsync -az --delete \
   --exclude='.env' \
   --exclude='.env.local' \
   --exclude='/.controller-agent/' \
-  ./ "$target:$remote_root/"
-rsync -az --delete --include='*.tar.gz' --exclude='*' artifacts/ "$target:$remote_root/artifacts/"
+  -- ./ "$target:$remote_root/"
+rsync -azs --delete --include='*.tar.gz' --exclude='*' -- artifacts/ "$target:$remote_root/artifacts/"
 
 # The host serves the Control Plane and Web only, so it installs just those
 # workspaces; the Agent's native dependencies are built where packages are made.
-ssh "$target" "bash -s" -- "$remote_root" "$component" <<'REMOTE'
+ssh -- "$target" "bash -s -- $quoted_remote_root $component" <<'REMOTE'
 set -euo pipefail
 remote_root="$1"
 component="$2"

@@ -1,0 +1,10 @@
+# Replace tunnel-user with the dedicated account used by the edge host.
+Match User tunnel-user
+    AuthenticationMethods publickey
+    AllowTcpForwarding local
+    PermitOpen 127.0.0.1:8080
+    PermitTTY no
+    X11Forwarding no
+    AllowAgentForwarding no
+    MaxSessions 0
+Match all

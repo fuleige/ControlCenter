@@ -5,8 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/root/codes/ControlerCenter
-# Loopback only: Nginx terminates TLS and is the only public entry.
+# The production deployment script sets this to the checkout directory.
+WorkingDirectory=/opt/controller-center
+# Loopback only: the application Nginx forwards requests from the edge tunnel.
 Environment=CONTROL_HOST=127.0.0.1
 Environment=CONTROL_PORT=8787
 Environment=PUBLIC_ORIGIN=https://c.llmdev.cn

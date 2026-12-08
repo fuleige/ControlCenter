@@ -127,23 +127,31 @@ npm run dev:web
 
 ### 生产环境与发布
 
-生产环境运行在 `root@186.244.240.41`（Ubuntu 24.04，Node.js 26），`c.llmdev.cn` 直接解析到该主机，2026-11-04 起不再经 SSH 隧道转发：
+生产域名 `c.llmdev.cn` 指向公网入口。公网入口通过 SSH 隧道访问应用主机，后者运行 Web 和 Control Plane。
 
-- 代码位于 `/root/codes/ControlerCenter`，数据（SQLite、密钥、附件、备份）位于其中的 `data/`，Agent 安装包位于 `artifacts/`。
-- Control Plane 是 systemd 服务 `controller-center-control-plane`，只监听 `127.0.0.1:8787`，开机自启、崩溃自动拉起；日志写入 `/var/log/controller-center/control-plane.log`，按周轮转。服务固定使用 `PUBLIC_ORIGIN`/`CORS_ORIGIN=https://c.llmdev.cn` 与 `TRUST_PROXY=true`，主机级覆盖写在 `/etc/controller-center/control-plane.env`。
-- Nginx 是唯一的公网入口：443 终止 TLS，Web 静态文件来自 `/var/www/controller-center-web/current`，API、SSE、Agent WebSocket、节点注册与文件传输反向代理到回环端口；80 只做 HTTPS 跳转（防火墙当前未放行 80）。
-- 证书位于 `/etc/nginx/ssl/c.llmdev.cn/`（`fullchain.pem`、`key.pem`）。
+- 公网 Nginx 在 443 终止 TLS，经隧道的 `127.0.0.1:18080` 访问应用。80 端口提供 ACME HTTP-01 验证及 HTTPS 跳转。`certbot.timer` 负责续期，续期后重新加载 Nginx。
+- 应用 Nginx 只监听 `127.0.0.1:8080`，从 `/var/www/controller-center-web/current` 提供 Web 静态文件，并将 API、SSE、WebSocket 和文件请求转发给 Control Plane。隧道专用账号只允许转发到该应用端口。
+- Control Plane 由 `controller-center-control-plane` systemd 服务管理，监听 `127.0.0.1:8787`。日志写入 `/var/log/controller-center/control-plane.log`，按周轮转。`PUBLIC_ORIGIN` 和 `CORS_ORIGIN` 默认使用生产域名，`TRUST_PROXY` 默认为 `true`，主机级覆盖写在 `/etc/controller-center/control-plane.env`。
+- 应用主机的 `data/` 保存 SQLite、密钥、附件和备份，`artifacts/` 保存 Agent 安装包。生产服务使用 Ubuntu 24.04 和 Node.js 26。
 
-在开发机发布：当前工作区（含未提交改动）经 rsync 同步到生产主机，再在主机上安装依赖、编译并重启。主机上的 `data/`、`node_modules` 与编译产物不会被覆盖；依赖只在 `package-lock.json` 变化时重装，且只安装服务端用到的 workspace。
+真实机器名称、IP、SSH 账号和部署路径保存在开发机仓库根目录的 `.deploy-local/inventory.md`。从 `deploy/production.env.example` 创建 `.deploy-local/production.env`，填入应用主机的 SSH 目标和绝对部署路径。发布脚本优先采用显式传入的 `CONTROLLER_CENTER_DEPLOY_HOST` 和 `CONTROLLER_CENTER_REMOTE_ROOT`，其余值读取本地文件。Git 和 rsync 均排除 `.deploy-local/`，凭据由各主机管理。
+
+在开发机发布时，当前工作区（含未提交改动）经 rsync 同步到应用主机，再在主机上安装依赖、编译并重启相关组件。同步会保留 `data/`、`node_modules` 和编译产物。依赖只在 `package-lock.json` 变化时重装，且只安装服务端所需的 workspace。
 
 ```bash
 npm run deploy:remote -- control-plane   # 只更新 Control Plane
-npm run deploy:remote -- web             # 只更新 Web（同时更新 Nginx 配置）
+npm run deploy:remote -- web             # 更新 Web 和应用 Nginx 配置
 npm run deploy:remote -- all             # 两者都更新（默认）
 npm run deploy:remote -- sync            # 只同步代码并安装依赖
 ```
 
-可用 `CONTROLLER_CENTER_DEPLOY_HOST`、`CONTROLLER_CENTER_REMOTE_ROOT` 改变目标主机和目录。Agent 安装包仍在开发机用 Node.js 24 构建（`npm run package:agent`），`artifacts/*.tar.gz` 会随每次发布镜像到主机；Control Plane 重启后才会提供新版本下载。主机上的 `npm run deploy:control-plane:production`、`npm run deploy:web:production` 是上述命令在主机侧执行的步骤，也可登录主机直接运行。Web 发布只保留当前与上一个 release。
+Agent 安装包在开发机用 Node.js 24 构建（`npm run package:agent`），`artifacts/*.tar.gz` 会随每次发布镜像到主机。Control Plane 重启后才会提供新版本下载。应用主机上的 `npm run deploy:control-plane:production`、`npm run deploy:web:production` 是上述命令在主机侧执行的步骤，也可登录主机直接运行。Web 发布只保留当前与上一个 release。
+
+首次配置公网入口和隧道时，按以下步骤安装主机配置。
+
+1. 在应用主机按 `deploy/ssh/controller-center-backend.conf.example` 配置隧道专用账号，将 `tunnel-user` 替换为实际账号，验证 `sshd -t` 后加载配置。从单机部署迁移时，在公网入口切换完成后停用应用主机上旧的公网 Nginx 配置 `controller-center-web.conf`。
+2. 按 `deploy/edge-tunnel.env.example` 创建 `.deploy-local/edge-tunnel.env`，填写实际隧道 SSH 目标并安装到公网入口的 `/etc/controller-center/edge-tunnel.env`。边缘主机使用 `/etc/controller-center/backend-tunnel-key` 认证，应用主机公钥须按 `controller-center-backend` 别名写入 `/etc/controller-center/backend-known-hosts`。将 `deploy/systemd/controller-center-edge-tunnel.service` 安装到 `/etc/systemd/system/`，执行 `systemctl daemon-reload` 和 `systemctl enable --now controller-center-edge-tunnel`。
+3. 在公网入口使用 `/var/www/controller-center-acme` 作为 HTTP-01 验证目录。证书签发到 `/etc/letsencrypt/live/c.llmdev.cn/` 后，安装 `deploy/nginx/controller-center-edge.conf` 并在 `nginx -t` 通过后加载。将 `deploy/letsencrypt/reload-controller-center-nginx` 安装为 `/etc/letsencrypt/renewal-hooks/deploy/` 下的可执行钩子。
 
 本机开发服务（5174）可以直接代理到生产控制面，共享节点、会话与登录：
 
@@ -153,7 +161,7 @@ CONTROL_PROXY_URL=https://c.llmdev.cn CONTROL_PROXY_ORIGIN=https://c.llmdev.cn n
 
 生产控制中心不要直接执行 `node apps/control-plane/dist/index.js`，统一由 systemd 管理。
 
-若临时通过域名反向代理 Vite 开发服务，可用逗号分隔的 `WEB_ALLOWED_HOSTS` 配置 Host 白名单；仓库默认允许 `c.llmdev.cn`。生产部署仍应使用构建后的 Nginx Web 容器，而不是长期运行 Vite。
+若临时通过域名反向代理 Vite 开发服务，可用逗号分隔的 `WEB_ALLOWED_HOSTS` 配置 Host 白名单，默认允许 `c.llmdev.cn`。生产 Web 由应用 Nginx 提供构建后的静态文件。
 
 ## 独立部署
 
