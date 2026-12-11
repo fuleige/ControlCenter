@@ -1,9 +1,10 @@
 import { test, expect } from '@playwright/test';
-import { writeFile, readFile, readdir, open, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { writeFile, readFile, readdir, open, mkdtemp, mkdir, opendir, realpath, rename, rm, stat, lstat, symlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { DEFAULT_NODE_FILES_STUN_URLS } from '@controller-center/protocol';
 import { nodeToolsHarness } from '../../../tests/node-tools-harness';
 let harness: Awaited<ReturnType<typeof nodeToolsHarness>>;
@@ -30,10 +31,10 @@ test('节点文件优先打开所选工作空间，目录失效时回退到默�
     { id: 'missing', name: '失效项目', path: path.join(defaultPath, 'missing') },
   ] }] } }));
 
-  const pathInput = page.getByRole('textbox', { name: '节点目录路径' });
+  const pathInput = page.getByRole('textbox', { name: '节点文件或目录路径' });
   await page.goto(`${harness.origin}/nodes/node/files?workspace=project`);
   await expect(pathInput).toHaveValue(project);
-  await expect(page.getByRole('button', { name: '项目附件.txt' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '项目附件.txt', exact: true })).toBeVisible();
 
   await page.goto(`${harness.origin}/nodes/node/files?workspace=missing`);
   await expect(pathInput).toHaveValue(defaultPath);
@@ -42,6 +43,175 @@ test('节点文件优先打开所选工作空间，目录失效时回退到默�
   await page.goto(`${harness.origin}/nodes/node/files?workspace=deleted`);
   await expect(pathInput).toHaveValue(defaultPath);
   await expect(page.getByText('该工作空间不存在，已打开节点默认目录。')).toBeVisible();
+});
+
+test('打开文件绝对路径后选中分页以外的文件和文件软链接', async ({ page }) => {
+  const directory = await mkdtemp(path.join(await realpath(harness.directory), '项目-'));
+  const files = Array.from({ length: 205 }, (_, index) => `数据 ${index} #?.bin`);
+  await Promise.all(files.map(name => writeFile(path.join(directory, name), 'data')));
+  const listing = await opendir(directory);
+  const names: string[] = [];
+  for await (const entry of listing) names.push(entry.name);
+  const selected = names.at(-1)!;
+
+  await page.goto(`${harness.origin}/nodes/node/files`);
+  const pathInput = page.getByRole('textbox', { name: '节点文件或目录路径' });
+  await expect(pathInput).not.toHaveValue('');
+  await pathInput.fill(path.join(directory, selected));
+  await pathInput.press('Enter');
+  await expect(pathInput).toHaveValue(directory);
+  await expect(page.getByRole('checkbox', { name: `选择 ${selected}`, exact: true })).toBeChecked();
+  await page.getByRole('button', { name: '刷新', exact: true }).click();
+  await expect(page.locator('.node-files-list')).toHaveAttribute('aria-busy', 'false');
+  await expect(page.getByRole('checkbox', { name: `选择 ${selected}`, exact: true })).toBeChecked();
+  await page.getByRole('button', { name: '加载更多' }).click();
+  await expect(page.getByRole('button', { name: '加载更多' })).toHaveCount(0);
+  await expect(page.getByRole('checkbox', { name: `选择 ${selected}`, exact: true })).toHaveCount(1);
+
+  const anotherFile = files.find(name => name !== selected)!;
+  await pathInput.fill(`"${path.join(directory, anotherFile)}"`);
+  await page.getByRole('button', { name: '定位', exact: true }).click();
+  await expect(pathInput).toHaveValue(directory);
+  await expect(page.getByRole('checkbox', { name: `选择 ${anotherFile}`, exact: true })).toBeChecked();
+  await pathInput.fill(pathToFileURL(path.join(directory, selected)).href);
+  await pathInput.press('Enter');
+  await expect(pathInput).toHaveValue(directory);
+  await expect(page.getByRole('checkbox', { name: `选择 ${selected}`, exact: true })).toBeChecked();
+
+  const linkDir = await mkdtemp(path.join(await realpath(harness.directory), 'links-'));
+  const link = path.join(linkDir, '软链接 #?.bin');
+  await symlink(path.join(directory, selected), link);
+  await page.goto(`${harness.origin}/nodes/node/files#${new URLSearchParams({ path: link })}`);
+  await expect(pathInput).toHaveValue(linkDir);
+  await expect(page.getByRole('checkbox', { name: '选择 软链接 #?.bin' })).toBeChecked();
+  const request = page.waitForRequest(req => req.url().endsWith('/api/node-tools/files/downloads') && req.method() === 'POST');
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: '下载所选文件（1）' }).click();
+  expect((await request).postDataJSON()).toMatchObject({ path: link });
+  const downloadedPath = await (await download).path();
+  expect(await readFile(downloadedPath, 'utf8')).toBe('data');
+});
+
+test('默认目录读取期间可以输入文件路径并定位', async ({ page }) => {
+  const parent = await mkdtemp(path.join(await realpath(harness.directory), 'pending-'));
+  const filename = '待定位.md';
+  const file = path.join(parent, filename);
+  await writeFile(file, 'target');
+  let releaseListing!: () => void;
+  const delayedListing = new Promise<void>(resolve => { releaseListing = resolve; });
+  await page.route('**/api/node-tools/files/list?*', async route => {
+    if (new URL(route.request().url()).searchParams.get('path') !== '') return route.continue();
+    await delayedListing;
+    await route.continue();
+  });
+  const initialRequest = page.waitForRequest(request => request.url().includes('/api/node-tools/files/list?'));
+  try {
+    await page.goto(`${harness.origin}/nodes/node/files`);
+    await initialRequest;
+    const input = page.getByRole('textbox', { name: '节点文件或目录路径' });
+    await input.fill(file);
+    await input.press('Enter');
+    await expect(input).toHaveValue(parent);
+    await expect(page.getByRole('checkbox', { name: `选择 ${filename}`, exact: true })).toBeChecked();
+  } finally {
+    releaseListing();
+  }
+});
+
+test('节点文件可以创建子目录，重名和非法名称保留输入', async ({ page }) => {
+  const directory = await realpath(harness.directory);
+  await writeFile(path.join(directory, '已有文件'), '原内容');
+  await page.goto(`${harness.origin}/nodes/node/files`);
+  await page.getByRole('button', { name: '新建文件夹' }).click();
+  const dialog = page.getByRole('dialog', { name: '新建文件夹' });
+  const input = dialog.getByRole('textbox', { name: '文件夹名称' });
+  await expect(input).toBeFocused();
+  await input.fill('已有文件');
+  await input.press('Enter');
+  await expect(dialog.getByRole('alert')).toContainText('已存在同名文件或文件夹');
+  await expect(input).toHaveValue('已有文件');
+  await input.fill('../非法');
+  await dialog.getByRole('button', { name: '创建', exact: true }).click();
+  await expect(dialog.getByRole('alert')).toContainText('文件名称无效');
+  await input.fill('新建 文件夹');
+  await input.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '新建 文件夹', exact: true })).toBeVisible();
+  expect((await stat(path.join(directory, '新建 文件夹'))).isDirectory()).toBe(true);
+  expect(await readFile(path.join(directory, '已有文件'), 'utf8')).toBe('原内容');
+});
+
+test('节点文件可复制名称和路径，删除文件和非空文件夹默认选中取消', async ({ context, page }) => {
+  const directory = await mkdtemp(path.join(await realpath(harness.directory), 'delete-case-'));
+  const folder = path.join(directory, '待删除文件夹');
+  const report = path.join(directory, '待删除文件 #?.txt');
+  const kept = path.join(directory, '保留文件.txt');
+  await mkdir(path.join(folder, '子目录'), { recursive: true });
+  await writeFile(path.join(folder, '子目录', '数据.txt'), 'nested file');
+  await writeFile(report, 'remove');
+  await writeFile(kept, 'keep');
+  await symlink(kept, path.join(folder, '指向保留文件'));
+  const link = path.join(directory, '保留文件的软链接');
+  await symlink(kept, link);
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: harness.origin });
+  await page.goto(`${harness.origin}/nodes/node/files#${new URLSearchParams({ path: directory })}`);
+
+  await page.getByRole('button', { name: '复制文件名 待删除文件 #?.txt' }).click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(path.basename(report));
+  await page.getByRole('button', { name: '复制绝对路径 待删除文件 #?.txt' }).click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(report);
+  await page.getByRole('button', { name: '复制文件夹名 待删除文件夹' }).click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(path.basename(folder));
+  await page.getByRole('button', { name: '复制绝对路径 待删除文件夹' }).click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(folder);
+  await expect(page.locator('tbody input:checked')).toHaveCount(0);
+
+  await page.getByRole('checkbox', { name: '选择 待删除文件夹', exact: true }).check();
+  await expect(page.getByRole('button', { name: '下载所选文件（0）', exact: true })).toBeDisabled();
+  await page.getByRole('checkbox', { name: '选择 待删除文件 #?.txt', exact: true }).check();
+  await page.getByRole('checkbox', { name: '选择 保留文件的软链接', exact: true }).check();
+  const deleteButton = page.getByRole('button', { name: '删除所选（3）', exact: true });
+  await deleteButton.click();
+  const dialog = page.getByRole('dialog', { name: '确认删除', exact: true });
+  await expect(dialog).toContainText('选中的文件夹及其中的全部内容都会被删除');
+  await expect(dialog).toContainText('选中的软链接仅删除链接本身');
+  const cancel = dialog.getByRole('button', { name: '取消', exact: true });
+  await expect(cancel).toBeFocused();
+  await cancel.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  expect(await readFile(report, 'utf8')).toBe('remove');
+  expect(await readFile(path.join(folder, '子目录', '数据.txt'), 'utf8')).toBe('nested file');
+
+  await deleteButton.click();
+  await expect(cancel).toBeFocused();
+  await dialog.getByRole('button', { name: '确认删除', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByText('已删除 3 项', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '待删除文件夹', exact: true })).toHaveCount(0);
+  for (const target of [folder, report, link]) await expect(lstat(target)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readFile(kept, 'utf8')).toBe('keep');
+});
+
+test('确认后跳过已被替换的同名文件并报告部分删除结果', async ({ page }) => {
+  const directory = await mkdtemp(path.join(await realpath(harness.directory), 'delete-stale-'));
+  const replaced = path.join(directory, '替换.txt');
+  const deleted = path.join(directory, '普通文件.txt');
+  await writeFile(replaced, 'original');
+  await writeFile(deleted, 'delete me');
+  await page.goto(`${harness.origin}/nodes/node/files#${new URLSearchParams({ path: directory })}`);
+  await page.getByRole('checkbox', { name: '选择 替换.txt', exact: true }).check();
+  await page.getByRole('checkbox', { name: '选择 普通文件.txt', exact: true }).check();
+  await page.getByRole('button', { name: '删除所选（2）', exact: true }).click();
+  await rename(replaced, path.join(directory, '旧文件.txt'));
+  await writeFile(replaced, 'replacement');
+  await page.getByRole('dialog', { name: '确认删除', exact: true }).getByRole('button', { name: '确认删除', exact: true }).click();
+  const outcome = page.getByRole('dialog', { name: '删除结果', exact: true });
+  await expect(outcome.getByRole('alert')).toContainText('已删除 1 项，1 项未能完整删除');
+  await expect(outcome.getByRole('listitem')).toContainText('替换.txt · 项目已变化');
+  expect(await readFile(replaced, 'utf8')).toBe('replacement');
+  await expect(lstat(deleted)).rejects.toMatchObject({ code: 'ENOENT' });
+  await outcome.getByRole('button', { name: '关闭', exact: true }).click();
+  await expect(page.getByRole('checkbox', { name: '选择 替换.txt', exact: true })).not.toBeChecked();
 });
 
 test('终端右键粘贴且不额外发送回车，Shift 右键保留浏览器菜单', async ({ context, page }) => {
@@ -779,19 +949,20 @@ test('file browser and transfers remain visible and scroll independently in a sh
 });
 
 test('文件管理支持点击选择、全选当前列表和取消选择', async ({ page }) => {
-  await writeFile(path.join(harness.directory, '选择一.txt'), 'first');
-  await writeFile(path.join(harness.directory, '选择二.txt'), 'second');
-  await page.goto(`${harness.origin}/nodes/node/files`);
+  const directory = await mkdtemp(path.join(await realpath(harness.directory), 'select-case-'));
+  await mkdir(path.join(directory, '保留目录'));
+  await writeFile(path.join(directory, '选择一.txt'), 'first');
+  await writeFile(path.join(directory, '选择二.txt'), 'second');
+  await page.goto(`${harness.origin}/nodes/node/files#${new URLSearchParams({ path: directory })}`);
   await expect(page.locator('tbody tr').first().locator('.node-file-type')).toHaveText('目录');
   const first = page.getByRole('checkbox', { name: '选择 选择一.txt', exact: true });
   await page.getByRole('button', { name: '选择一.txt', exact: true }).click();
   await expect(first).toBeChecked();
   await expect(page.getByRole('button', { name: '下载所选文件（1）', exact: true })).toBeEnabled();
   await page.getByRole('checkbox', { name: '全选当前目录文件' }).check();
-  const files = page.locator('tbody input[type=checkbox]');
-  const count = await files.count();
-  expect(count).toBeGreaterThanOrEqual(2);
-  await expect(page.locator('tbody input:checked')).toHaveCount(count);
+  await expect(page.locator('tbody input:checked')).toHaveCount(2);
+  await expect(page.getByRole('checkbox', { name: '选择 选择二.txt', exact: true })).toBeChecked();
+  await expect(page.getByRole('checkbox', { name: '选择 保留目录', exact: true })).not.toBeChecked();
   await page.getByRole('button', { name: '取消选择', exact: true }).click();
   await expect(page.locator('tbody input:checked')).toHaveCount(0);
   await expect(page.getByRole('button', { name: '下载所选文件（0）', exact: true })).toBeDisabled();
@@ -844,12 +1015,12 @@ test('文件上传完成自动刷新列表并保留选择和未提交的路径',
   await page.goto(`${harness.origin}/nodes/node/files`);
   const existing = page.getByRole('checkbox', { name: '选择 保留选择.txt' });
   await existing.check();
-  await page.getByLabel('节点目录路径').fill('/尚未打开的目录');
+  await page.getByLabel('节点文件或目录路径').fill('/尚未打开的目录');
   await page.locator('input[type=file]').setInputFiles({ name: '自动刷新.txt', mimeType: 'text/plain', buffer: Buffer.from('automatic refresh') });
   await expect(page.getByRole('status').filter({ hasText: '已上传到节点' })).toBeVisible();
   await expect(page.getByRole('checkbox', { name: '选择 自动刷新.txt' })).toBeVisible();
   await expect(existing).toBeChecked();
-  await expect(page.getByLabel('节点目录路径')).toHaveValue('/尚未打开的目录');
+  await expect(page.getByLabel('节点文件或目录路径')).toHaveValue('/尚未打开的目录');
   expect(await readFile(path.join(harness.directory, '自动刷新.txt'), 'utf8')).toBe('automatic refresh');
   await page.screenshot({ path: '/tmp/controller-center-files-ui-after.png', fullPage: true });
 });

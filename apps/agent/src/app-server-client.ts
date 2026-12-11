@@ -1,6 +1,5 @@
 import { EventEmitter } from "node:events";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import readline from "node:readline";
 import { isRecord, type RunErrorCode } from "@controller-center/protocol";
 
 export interface ClassifiedAppServerError {
@@ -255,8 +254,22 @@ export class AppServerClient extends EventEmitter {
       appServerSpawnOptions(this.workingDirectory),
     );
     this.process = child;
-    const lines = readline.createInterface({ input: child.stdout });
-    lines.on("line", (line) => this.onLine(line));
+    // Decode UTF-8 across chunks and recognize only LF as a JSONL delimiter.
+    const lineParts: string[] = [];
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      let start = 0;
+      for (let end = chunk.indexOf("\n"); end !== -1; end = chunk.indexOf("\n", start)) {
+        lineParts.push(chunk.slice(start, end));
+        const line = lineParts.join("");
+        lineParts.length = 0;
+        this.onLine(line);
+        start = end + 1;
+      }
+      if (start < chunk.length) lineParts.push(chunk.slice(start));
+    });
+    child.stdout.once("end", () => {
+      if (lineParts.length > 0) this.onLine(lineParts.join(""));
+    });
     child.stderr.on("data", (chunk: Buffer) => this.emit("stderr", chunk.toString()));
     // A binary that exits during initialization can close stdin before the
     // child "exit" event is observed. Always consume the stream error so an

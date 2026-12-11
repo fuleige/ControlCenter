@@ -19,6 +19,7 @@ const currentVersion = JSON.parse(readFileSync(path.join(repositoryRoot, 'apps/a
 if (version !== currentVersion) throw new Error(`Source Agent v${version} is outdated; current version is v${currentVersion}`);
 const target = "darwin-arm64";
 const sourceName = path.basename(archive).replace(/\.tar\.gz$/, "");
+const archiveRoot = 'controller-center-agent';
 const releaseName = `controller-center-agent-v${version}-${target}`;
 const artifactDirectory = path.resolve(process.env.AGENT_PACKAGE_OUTPUT_DIR || path.join(repositoryRoot, "artifacts"));
 const finalArtifact = path.join(artifactDirectory, `${releaseName}.tar.gz`);
@@ -40,7 +41,8 @@ function checkArm64MachO(location) {
 
 try {
   run("tar", ["-xzf", archive, "-C", temporary]);
-  const directory = path.join(temporary, sourceName);
+  const directory = [archiveRoot, sourceName].map(name => path.join(temporary, name)).find(existsSync);
+  if (!directory) throw new Error('Agent archive has no package root');
   const infoPath = path.join(directory, "BUILD-INFO.json");
   const info = JSON.parse(readFileSync(infoPath, "utf8"));
   const packageInfo = JSON.parse(readFileSync(path.join(directory, "package.json"), "utf8"));
@@ -108,10 +110,10 @@ try {
   const readmePath = path.join(directory, "README.md");
   const previewNote = `> macOS ARM64 测试安装包：沿用 Agent v${version} 的运行代码和锁定依赖，使用 node-pty@${ptyInfo.version} 和 node-datachannel@${rtcInfo.version} 官方 macOS ARM64 预编译模块。已检查架构、完整性及 spawn-helper 执行权限，终端和 WebRTC 仍待 Mac 实机验证。需要 ARM64 Node.js 24 或以上版本；Node 26 可通过版本检查，原生能力仍需实测。可用 node -p 'process.platform + "-" + process.arch' 确认输出为 darwin-arm64。升级现有节点时保留原工作目录及 AGENT_DATA_DIR，无需重新注册。\n\n`;
   writeFileSync(readmePath, previewNote + readFileSync(path.join(repositoryRoot, 'docs/agent-cli.md'), 'utf8'));
-  const releaseDirectory = path.join(temporary, releaseName);
-  renameSync(directory, releaseDirectory);
+  const releaseDirectory = path.join(temporary, archiveRoot);
+  if (directory !== releaseDirectory) renameSync(directory, releaseDirectory);
   if (!existsSync(artifactDirectory)) throw new Error("Artifact output directory must already exist");
-  run("tar", ["-czf", temporaryArtifact, "-C", temporary, releaseName]);
+  run("tar", ["-czf", temporaryArtifact, "-C", temporary, archiveRoot]);
   renameSync(temporaryArtifact, finalArtifact);
   chmodSync(finalArtifact, 0o644);
   const sha256 = createHash("sha256").update(readFileSync(finalArtifact)).digest("hex");

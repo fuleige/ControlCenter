@@ -1,9 +1,10 @@
 import { randomBytes } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { AGENT_PACKAGE_SHARED_PATH, agentDownloadName } from '@controller-center/protocol';
 import { AGENT_PACKAGE_TARGETS, findAgentPackage, listAgentPackages, type AgentPackageDescriptor } from './agent-package.js';
 
-export const AGENT_PACKAGE_SHARED_PATH = '/api/agent-package/shared';
+export { AGENT_PACKAGE_SHARED_PATH };
 const linkLifetimeMs = 60 * 60 * 1000;
 interface DownloadClaims { version: string; target?: string; sha256: string; expiresAt: number }
 
@@ -48,20 +49,21 @@ export function registerAgentPackageDownloadLinks(app: FastifyInstance, options:
       : listAgentPackages(options.directory, options.version)[0] ?? findAgentPackage(options.directory, options.version);
     if (!descriptor) return reply.code(404).send({ error: '所选客户端安装包尚未生成' });
     const { ticket, expiresAt } = links.issue(descriptor);
-    const url = new URL(`${AGENT_PACKAGE_SHARED_PATH}/${ticket}/${descriptor.fileName}`, `${options.publicOrigin}/`).href;
-    return { url, expiresAt, fileName: descriptor.fileName };
+    const fileName = agentDownloadName(descriptor.target);
+    const url = new URL(`${AGENT_PACKAGE_SHARED_PATH}/${ticket}/${fileName}`, `${options.publicOrigin}/`).href;
+    return { url, expiresAt, fileName };
   });
   app.get<{ Params: { ticket: string; fileName: string } }>(`${AGENT_PACKAGE_SHARED_PATH}/:ticket/:fileName`, async (request, reply) => {
     reply.header('Cache-Control', 'private, no-store');
     const claims = links.read(request.params.ticket);
     if (!claims || claims.version !== options.version) return reply.code(410).send({ error: '下载链接已失效，请在页面重新复制' });
     const descriptor = findAgentPackage(options.directory, claims.version, claims.target);
-    if (!descriptor || descriptor.fileName !== request.params.fileName || descriptor.sha256 !== claims.sha256) {
+    if (!descriptor || agentDownloadName(descriptor.target) !== request.params.fileName || descriptor.sha256 !== claims.sha256) {
       return reply.code(410).send({ error: '安装包已更新或移除，请在页面重新复制下载链接' });
     }
     reply.header('Content-Type', 'application/gzip');
     reply.header('Content-Length', String(descriptor.size));
-    reply.header('Content-Disposition', `attachment; filename="${descriptor.fileName}"`);
+    reply.header('Content-Disposition', `attachment; filename="${request.params.fileName}"`);
     reply.header('X-Content-Type-Options', 'nosniff');
     return reply.send(createReadStream(descriptor.filePath));
   });

@@ -1,6 +1,6 @@
 import { once } from "node:events";
 import { createServer, type Server } from "node:http";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CODEX_PROXY_ONLY_ARGUMENT,
   OutboundNetwork,
@@ -89,12 +89,16 @@ describe("Agent outbound proxy policy", () => {
     const targetUrl = `http://127.0.0.1:${targetPort}/agent/enroll`;
     const defaultNetwork = new OutboundNetwork(false);
     const codexOnlyNetwork = new OutboundNetwork(true);
+    const route = vi.fn();
 
     try {
-      expect(await (await defaultNetwork.fetch(targetUrl)).text()).toBe("proxy-response");
+      expect(await (await defaultNetwork.fetch(targetUrl, undefined, route)).text()).toBe("proxy-response");
       expect(proxyRequestCount).toBe(1);
-      expect(await (await codexOnlyNetwork.fetch(targetUrl)).text()).toBe("control-center");
+      expect(await (await codexOnlyNetwork.fetch(targetUrl, undefined, route)).text()).toBe("control-center");
+      process.env.NO_PROXY = "127.0.0.1";
+      expect(await (await defaultNetwork.fetch(targetUrl, undefined, route)).text()).toBe("control-center");
       expect(proxyRequestCount).toBe(1);
+      expect(route.mock.calls).toEqual([["proxy"], ["forced-direct"], ["direct"]]);
     } finally {
       await Promise.all([defaultNetwork.destroy(), codexOnlyNetwork.destroy()]);
       await Promise.all([close(proxy), close(target)]);

@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { describe, expect, it, vi } from "vitest";
 import {
+  AppServerClient,
   appServerArguments,
   appServerSpawnOptions,
   classifyAppServerError,
@@ -7,6 +11,45 @@ import {
   threadStartSecurity,
   turnSandboxPolicy,
 } from "./app-server-client.js";
+
+vi.mock("node:child_process", { spy: true });
+
+describe("Codex App Server JSONL", () => {
+  it("preserves Unicode separators and UTF-8 split across stdout chunks", async () => {
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      kill: vi.fn(),
+    });
+    vi.mocked(spawn).mockReturnValueOnce(child as unknown as ChildProcessWithoutNullStreams);
+    const client = new AppServerClient("codex");
+    const onError = vi.fn();
+    const onNotification = vi.fn();
+    client.on("clientError", onError);
+    client.on("notification", onNotification);
+    const starting = client.start();
+    child.stdout.write(Buffer.from('{"id":1,"result":{}}\n'));
+    await starting;
+
+    try {
+      const output = "Xcode\u2028Copy this report to the clipboard…\u2029已复制 😀";
+      const result = { thread: { id: "saved-thread", turns: [{ output }] } };
+      const response = client.request("thread/resume", { threadId: "saved-thread" }, 250);
+      const message = Buffer.from(JSON.stringify({ id: 2, result }));
+      for (const byte of message) child.stdout.write(Buffer.of(byte));
+      // A single stdout chunk can end one response and contain several more messages.
+      const first = { method: "item/started", params: { output } };
+      const second = { method: "item/completed", params: { output } };
+      child.stdout.write(Buffer.from(`\n${JSON.stringify(first)}\n${JSON.stringify(second)}\r\n`));
+      await expect(response).resolves.toEqual(result);
+      expect(onNotification.mock.calls).toEqual([[first], [second]]);
+      expect(onError).not.toHaveBeenCalled();
+    } finally {
+      client.close();
+    }
+  });
+});
 
 describe("Codex App Server launch arguments", () => {
   it("uses the normal sandboxed mode by default", () => {

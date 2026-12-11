@@ -10,6 +10,8 @@ import {
   TERMINAL_WORKSPACE_CAPABILITY,
   NODE_FILES_CAPABILITY,
   NODE_FILES_DIRECT_CAPABILITY,
+  NODE_FILES_MKDIR_CAPABILITY,
+  NODE_FILES_DELETE_CAPABILITY,
   WORKSPACE_FILE_READ_CAPABILITY,
   FAST_MODE_CAPABILITY,
   ATTACHMENT_CONTEXT_CAPABILITY,
@@ -55,6 +57,7 @@ import { MODEL_CACHE_SCHEMA_VERSION, parseCachedModelCatalog, parseModelCatalog,
 import { OutputSpeedTracker } from "./output-speed.js";
 import { quotaErrorMessage, readRuntimeQuota, resetRuntimeQuota } from "./runtime-quota.js";
 import { cleanupAttachmentCache, prepareAttachmentInputs } from "./attachment-inputs.js";
+import { LocalAgentMaintenance } from "./agent-maintenance.js";
 
 requireAgentPackageRuntime();
 
@@ -165,10 +168,22 @@ let reconnectStabilityTimer: NodeJS.Timeout | null = null;
 let attachmentCleanupTimer: NodeJS.Timeout | null = null;
 let reconnectAttempt = 0;
 let shuttingDown = false;
+let runtimeReady = false;
+let inFlightCommands = 0;
 let detectedCodexVersion: string | null = null;
 let tokenUsageBackfillRunning = false;
 const appServerSecurity = threadStartSecurity(config.yolo);
 let availableModels: ModelDescriptor[] = [];
+const maintenance = new LocalAgentMaintenance({
+  runtime: config.runtime,
+  binary: config.runtime === 'claude' ? config.claudeBinary : config.codexBinary,
+  controlUrl: config.controlUrl,
+  network: outboundNetwork,
+  busy: () => shuttingDown || inFlightCommands > 0 || startingRunIds.size > 0 || activeRunsByTurn.size > 0
+    || activeCompactionsByThread.size > 0 || nodeTerminals.busy || Boolean(nodeFiles?.busy),
+  send,
+  restart: () => shutdownAndExit(75),
+});
 
 function timestamp(): string {
   return new Date().toISOString();
@@ -685,7 +700,8 @@ async function ensureThreadLoaded(threadId: string): Promise<void> {
   const backfillLoad = tokenUsageBackfillLoads.get(threadId);
   if (backfillLoad) await backfillLoad;
   if (loadedThreads.has(threadId)) return;
-  await appServer.request("thread/resume", { threadId });
+  // Codex restores the stored context even when the resume reply omits the turns.
+  await appServer.request("thread/resume", { threadId, excludeTurns: true });
   loadedThreads.add(threadId);
 }
 
@@ -1111,15 +1127,18 @@ function connect(): void {
         maxConcurrentRuns: config.maxConcurrentRuns,
         workspaces: config.workspaces,
         models: availableModels,
-        capabilities: [WORKSPACE_FILE_READ_CAPABILITY, QUOTA_READ_CAPABILITY, ATTACHMENT_CONTEXT_CAPABILITY, ...(config.runtime === "codex" ? [QUOTA_RESET_CAPABILITY] : []), ...(availableModels.some((model) => model.supportsFastMode) ? [FAST_MODE_CAPABILITY] : []), ...(nodeTerminals.available ? [TERMINAL_PTY_CAPABILITY, TERMINAL_WORKSPACE_CAPABILITY] : []), ...(nodeFiles ? [NODE_FILES_CAPABILITY] : []), ...(nodeFiles?.direct.available ? [NODE_FILES_DIRECT_CAPABILITY] : [])],
+        capabilities: [WORKSPACE_FILE_READ_CAPABILITY, QUOTA_READ_CAPABILITY, ATTACHMENT_CONTEXT_CAPABILITY, ...maintenance.capabilities, ...(config.runtime === "codex" ? [QUOTA_RESET_CAPABILITY] : []), ...(availableModels.some((model) => model.supportsFastMode) ? [FAST_MODE_CAPABILITY] : []), ...(nodeTerminals.available ? [TERMINAL_PTY_CAPABILITY, TERMINAL_WORKSPACE_CAPABILITY] : []), ...(nodeFiles ? [NODE_FILES_CAPABILITY, NODE_FILES_MKDIR_CAPABILITY, NODE_FILES_DELETE_CAPABILITY] : []), ...(nodeFiles?.direct.available ? [NODE_FILES_DIRECT_CAPABILITY] : [])],
       },
     });
   });
 
   nextSocket.on("message", (data) => {
+    if (shuttingDown) return;
     try {
       const message = parseControlMessage(data.toString());
-      if (message.type === "control.nodeTool") {
+      if (message.type === "control.agentMaintenance") {
+        void maintenance.run(message);
+      } else if (message.type === "control.nodeTool") {
         if (message.command.action === "reset") {
           nodeTerminals.reset(); nodeFiles?.reset(); toolGeneration = message.generation;
         } else if (message.generation === toolGeneration) {
@@ -1149,6 +1168,7 @@ function connect(): void {
           })),
           reportedAt: timestamp(),
         });
+        maintenance.connected(runtimeReady);
         scheduleTokenUsageBackfill(message.tokenUsageBackfill);
         if (heartbeatTimer) clearInterval(heartbeatTimer);
         heartbeatTimer = setInterval(() => {
@@ -1162,7 +1182,8 @@ function connect(): void {
       } else if (message.type === "control.deliveryAck") {
         state.acknowledge(message.bootId, message.sequence);
       } else if (message.type === "control.command") {
-        void handleCommand(message.commandId, message.command);
+        inFlightCommands++;
+        void handleCommand(message.commandId, message.command).finally(() => { inFlightCommands--; });
       } else if (message.type === "control.workspaceValidate") {
         const result = validateWorkspacePath(message.path);
         send({
@@ -1175,9 +1196,11 @@ function connect(): void {
           }),
         });
       } else if (message.type === "control.quotaRead") {
-        void handleQuotaRead(message.requestId);
+        inFlightCommands++;
+        void handleQuotaRead(message.requestId).finally(() => { inFlightCommands--; });
       } else if (message.type === "control.quotaReset") {
-        void handleQuotaReset(message.requestId, message.idempotencyKey, message.creditId);
+        inFlightCommands++;
+        void handleQuotaReset(message.requestId, message.idempotencyKey, message.creditId).finally(() => { inFlightCommands--; });
       } else if (message.type === "control.workspaceFileRead") {
         try {
           const workspace = workspaceFor(message.workspaceId);
@@ -1266,6 +1289,7 @@ function shutdownAndExit(exitCode = 0): void {
 }
 process.on("SIGINT", () => shutdownAndExit());
 process.on("SIGTERM", () => shutdownAndExit());
+if (process.connected && process.env.CC_AGENT_UPDATE_RELEASES) process.on('disconnect', () => shutdownAndExit());
 
 console.log(`[agent] node ${config.nodeName} (${config.nodeId})`);
 console.log(`[agent] runtime: ${config.runtime === "claude" ? "Claude Code" : "Codex"} (${codexVersion()})`);
@@ -1287,6 +1311,7 @@ async function bootstrap(): Promise<void> {
   attachmentCleanupTimer = setInterval(cleanAttachments, 24 * 60 * 60 * 1000);
   try {
     await appServer.start();
+    runtimeReady = true;
     const cachedModels = readModelCache();
     if (cachedModels?.fresh) {
       availableModels = cachedModels.models;

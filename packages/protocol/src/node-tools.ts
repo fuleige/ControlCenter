@@ -4,6 +4,8 @@ export const TERMINAL_PTY_CAPABILITY = 'terminal_pty_v1';
 export const TERMINAL_WORKSPACE_CAPABILITY = 'terminal_workspace_v1';
 export const NODE_FILES_CAPABILITY = 'node_files_v1';
 export const NODE_FILES_DIRECT_CAPABILITY = 'node_files_direct_v1';
+export const NODE_FILES_MKDIR_CAPABILITY = 'node_files_mkdir_v1';
+export const NODE_FILES_DELETE_CAPABILITY = 'node_files_delete_v1';
 export const DEFAULT_NODE_FILES_STUN_URLS = [
   'stun:stun.cloudflare.com:3478',
   'stun:global.stun.twilio.com:3478',
@@ -13,6 +15,8 @@ export type NodeFileTransport = 'relay' | 'direct';
 export type NodeFileSignal = { type: 'offer' | 'answer'; sdp: string } | { type: 'candidate'; candidate: string; mid: string };
 export const NODE_FILE_MAX_BYTES = 1024 ** 3;
 export const NODE_FILE_CHUNK_BYTES = 1024 ** 2;
+export const NODE_FILE_DELETE_MAX_ENTRIES = 1000;
+export const NODE_FILE_DELETE_TIMEOUT_MS = 120_000;
 export const NODE_TOOL_LEASE_MS = 60_000;
 export const TERMINAL_WINDOW_BYTES = 256 * 1024;
 export const TERMINAL_FRAME_BYTES = 32 * 1024;
@@ -24,15 +28,29 @@ export interface NodeFileIdentity {
 export interface NodeFileEntry {
   name: string; path: string; type: 'directory' | 'file' | 'symlink' | 'other';
   size: number; modifiedAt: string; linkType?: 'directory' | 'file' | 'other' | 'unavailable';
+  deleteIdentity?: string;
 }
 export interface NodeDirectory {
   path: string; parent: string; entries: NodeFileEntry[]; nextCursor: number | null;
   user: string;
+  focusedFile?: NodeFileEntry;
+  deleteIdentity?: string;
 }
 export interface NodeUploadTarget {
   name: string; path: string; size: number; existing: NodeFileIdentity | null;
 }
 export interface NodeDownloadSource { path: string; name: string; size: number; identity: NodeFileIdentity }
+export interface NodeCreatedDirectory { path: string }
+export interface NodeFileDeleteRequest {
+  directory: string;
+  directoryIdentity: string;
+  entries: Array<{ name: string; identity: string }>;
+}
+export interface NodeFileDeleteResult {
+  deleted: string[];
+  failed: Array<{ name: string; error: string }>;
+}
+export type NodeFileRpcResult = NodeDirectory | NodeUploadTarget[] | NodeDownloadSource | NodeCreatedDirectory | NodeFileDeleteResult;
 
 export type NodeToolCommand =
   | { action: 'reset' }
@@ -42,7 +60,9 @@ export type NodeToolCommand =
   | { action: 'terminal.ack'; id: string; bytes: number }
   | { action: 'terminal.close'; id: string }
   | { action: 'terminal.lease'; id: string }
-  | { action: 'files.list'; requestId: string; path: string; cursor: number }
+  | { action: 'files.list'; requestId: string; path: string; cursor: number; resolveFile?: boolean }
+  | { action: 'files.mkdir'; requestId: string; directory: string; name: string }
+  | ({ action: 'files.delete'; requestId: string } & NodeFileDeleteRequest)
   | { action: 'files.preflight'; requestId: string; directory: string; files: Array<{ name: string; size: number }> }
   | { action: 'files.stat'; requestId: string; path: string }
   | { action: 'files.upload'; id: string; target: NodeUploadTarget; sha256: string; url: string; token: string }
@@ -65,7 +85,7 @@ export type NodeToolEvent =
   | { action: 'terminal.output'; id: string; data: string; bytes: number }
   | { action: 'terminal.exit'; id: string; exitCode: number; reason: string }
   | { action: 'terminal.error'; id: string; error: string }
-  | { action: 'files.result'; requestId: string; result?: NodeDirectory | NodeUploadTarget[] | NodeDownloadSource; error?: string }
+  | { action: 'files.result'; requestId: string; result?: NodeFileRpcResult; error?: string }
   | { action: 'files.progress'; id: string; offset: number; phase: 'transferring' | 'verifying' | 'committing' }
   | { action: 'files.complete'; id: string; sha256: string }
   | { action: 'files.error'; id: string; error: string; kind?: 'connection' | 'business' }

@@ -1,6 +1,7 @@
 import { Agent as DirectAgent, ProxyAgent, fetch as undiciFetch, type Dispatcher, type RequestInit, type Response } from "undici";
 import { HttpsProxyAgent } from "https-proxy-agent";
 import { getProxyForUrl } from "proxy-from-env";
+import type { AgentNetworkRoute } from "@controller-center/protocol";
 
 export const CODEX_PROXY_ONLY_ARGUMENT = "--codex-proxy-only";
 
@@ -72,8 +73,9 @@ export class OutboundNetwork {
 
   constructor(private readonly codexProxyOnly: boolean) {}
 
-  fetch(target: string | URL, init?: RequestInit): Promise<Response> {
+  fetch(target: string | URL, init?: RequestInit, onRoute?: (route: AgentNetworkRoute) => void): Promise<Response> {
     const proxyUrl = systemProxyForUrl(target, this.codexProxyOnly);
+    onRoute?.(this.codexProxyOnly ? "forced-direct" : proxyUrl ? "proxy" : "direct");
     let dispatcher: Dispatcher = this.direct;
     if (proxyUrl) {
       let proxy = this.fetchProxyAgents.get(proxyUrl);

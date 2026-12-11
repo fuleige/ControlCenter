@@ -2,10 +2,11 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import type { Terminal as XtermTerminal } from '@xterm/xterm';
-import { NODE_FILE_CHUNK_BYTES, NODE_FILE_MAX_BYTES, DirectConnectionError, type NodeDirectory, type NodeFileTaskView, type NodeUploadTarget, type NodeToolEvent, type NodeFileTransport } from '@controller-center/protocol';
+import { NODE_FILE_CHUNK_BYTES, NODE_FILE_DELETE_MAX_ENTRIES, NODE_FILE_MAX_BYTES, DirectConnectionError, type NodeDirectory, type NodeFileEntry, type NodeFileTaskView, type NodeUploadTarget, type NodeToolEvent, type NodeFileTransport } from '@controller-center/protocol';
 import { API_URL, ApiError, api, formatErrorMessage } from './api';
 import { createFilePage, FilePageApi, socketUrl, toolInfo, retryable, delay } from './node-tools-api';
-import { ToolIcon, TransferPanel, FileConfirmDialog, transferFinished, progressBytes, sizeText, type TransferRow } from './node-tools-ui';
+import { ToolIcon, TransferPanel, FileConfirmDialog, CreateDirectoryDialog, DeleteEntriesDialog, transferFinished, progressBytes, sizeText, type TransferRow } from './node-tools-ui';
+import { copyToClipboard } from './clipboard';
 import './node-tools.css';
 import { BrowserDirectFiles, canSaveDirect, filePickers, localIdentity, saveRelayFile, type LocalFileHandle, type LocalDirectoryHandle, type LocalWritable } from './direct-files';
 import type { DirectDiagnosticReport } from './direct-diagnostics';
@@ -244,12 +245,25 @@ const taskError = (task: NodeFileTaskView, message: string) => task.errorKind ==
 interface UploadBatch { files: File[]; planId: string; targets: NodeUploadTarget[]; transport: NodeFileTransport }
 interface DownloadItem { path: string; name: string; size: number; handle?: LocalFileHandle; identity?: string }
 interface DownloadBatch { items: DownloadItem[]; directory: LocalDirectoryHandle; existing: Map<string, string> }
+interface DeleteSelection {
+  directory: string; directoryIdentity: string; entries: Array<NodeFileEntry & { deleteIdentity: string }>;
+}
+function downloadable(entry: NodeFileEntry): boolean { return entry.type === 'file' || entry.linkType === 'file'; }
 const doneStates = new Set(['completed', 'failed', 'cancelled']);
 const phaseText: Record<NodeFileTaskView['phase'], string> = { 'browser-upload': '正在上传到服务器', 'node-upload': '正在写入节点', 'node-download': '正在准备下载', verifying: '正在校验文件', committing: '正在提交节点文件', ready: '准备完成', completed: '已上传到节点' };
+const linkedFilePath = () => new URLSearchParams(window.location.hash.slice(1)).get('path') || '';
 function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: string; name: string; workspace: Workspace | null; workspaceRequested: boolean }) {
   const [client, setClient] = useState<FilePageApi | null>(null); const [connectionStatus, setConnectionStatus] = useState('正在建立文件页面…');
   const [directory, setDirectory] = useState<NodeDirectory | null>(null); const [pathInput, setPathInput] = useState(''); const [loading, setLoading] = useState(false);
   const currentDirectory = useRef<NodeDirectory | null>(null); const refreshTimer = useRef<number | null>(null);
+  const pathEditRevision = useRef(0); const pathDirty = useRef(false); const browseAbort = useRef<AbortController | null>(null);
+  const [linkedPath, setLinkedPath] = useState(linkedFilePath);
+  const focusedRow = useRef<HTMLTableRowElement>(null);
+  const [mkdirSupported, setMkdirSupported] = useState(false);
+  const [deleteSupported, setDeleteSupported] = useState(false);
+  const [createInDirectory, setCreateInDirectory] = useState<string | null>(null);
+  const [deleteSelection, setDeleteSelection] = useState<DeleteSelection | null>(null);
+  const [feedback, setFeedback] = useState<{ message: string; failed?: boolean } | null>(null);
   const [error, setError] = useState(''); const [rows, setRows] = useState<Row[]>([]); const rowsRef = useRef<Row[]>([]);
   const [workspaceNotice, setWorkspaceNotice] = useState(workspaceRequested && !workspace ? '该工作空间不存在，已打开节点默认目录。' : '');
   const [batch, setBatch] = useState<UploadBatch | null>(null); const [busy, setBusy] = useState(false); const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -265,6 +279,17 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
   const [leaveConfirm, setLeaveConfirm] = useState(false);
   const alive = useRef(true); const listRevision = useRef(0); const queue = useRef(Promise.resolve()); const fileInput = useRef<HTMLInputElement>(null);
   useEffect(() => { currentDirectory.current = directory; }, [directory]);
+  useLayoutEffect(() => { focusedRow.current?.scrollIntoView({ block: 'nearest' }); }, [directory?.focusedFile]);
+  useEffect(() => {
+    if (!feedback) return;
+    const timer = window.setTimeout(() => setFeedback(null), 3000);
+    return () => window.clearTimeout(timer);
+  }, [feedback]);
+  useEffect(() => {
+    const updatePath = () => setLinkedPath(linkedFilePath());
+    window.addEventListener('hashchange', updatePath);
+    return () => window.removeEventListener('hashchange', updatePath);
+  }, []);
   const update = useCallback((key: string, changes: Partial<Row>) => {
     rowsRef.current = rowsRef.current.map((row) => {
       if (row.key !== key) return row;
@@ -288,6 +313,7 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
     alive.current = true; let active = true; let apiClient: FilePageApi | null = null; let socket: WebSocket | null = null; let reconnect: number | null = null; let attempts = 0;
     const stop = () => {
       active = false; alive.current = false;
+      browseAbort.current?.abort();
       if (reconnect !== null) window.clearTimeout(reconnect);
       if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current);
       rowsRef.current.forEach((row) => row.controller.abort());
@@ -308,10 +334,12 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
       };
       socket.onerror = () => { /* close drives bounded retries */ };
     };
-    void createFilePage(nodeId).then(({ pageId, direct: supported, stunUrls }) => {
+    void createFilePage(nodeId).then(({ pageId, direct: supported, mkdir, deleteEntries, stunUrls }) => {
       apiClient = new FilePageApi(pageId);
       if (!active) { void apiClient.close().catch(() => undefined); return; }
       setDirectSupported(supported);
+      setMkdirSupported(Boolean(mkdir));
+      setDeleteSupported(Boolean(deleteEntries));
       if (supported) direct.current = new BrowserDirectFiles(apiClient, stunUrls, (ready, message, report) => { if (active) { setDirectReady(ready); setDirectStatus(message); setDirectReport(report || null); } });
       else { setDirectReady(false); setDirectStatus('此节点尚不支持直连，可使用中转'); }
       connect();
@@ -320,50 +348,84 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
     return () => { window.removeEventListener('pagehide', stop); stop(); };
   }, [nodeId]);
   useEffect(() => { if (client && direct.current) void direct.current.probe(); }, [client]);
-  useEffect(() => {
-    if (!manualMode.current.upload) { const mode = directReady ? 'direct' : 'relay'; setUploadMode(mode); uploadChoice.current = mode; }
-    if (!manualMode.current.download) setDownloadMode(directReady && canSaveDirect(selected.size > 1) ? 'direct' : 'relay');
-  }, [directReady, selected.size]);
-  const browse = useCallback(async (target: string, cursor = 0, preserveSelection = false, defaultOnFailure = false) => {
+  const browse = useCallback(async (target: string, { cursor = 0, preserveSelection = false, preserveInput = false, defaultOnFailure = false, resolveFile = false } = {}) => {
     if (!client) return;
+    browseAbort.current?.abort();
+    const controller = new AbortController(); browseAbort.current = controller;
+    const signal = controller.signal;
+    const editRevision = pathEditRevision.current;
     const revision = ++listRevision.current; setLoading(true); setError('');
     try {
       const previousDirectory = currentDirectory.current;
-      let result;
+      const focusedPath = preserveSelection && previousDirectory?.path === target ? previousDirectory.focusedFile?.path : undefined;
+      const input = focusedPath ?? target;
+      const resolveInput = resolveFile || Boolean(focusedPath);
+      let result: NodeDirectory;
       try {
-        result = await client.list(target, cursor);
+        result = resolveInput ? await client.openPath(input, signal) : (await client.list(input, cursor, false, signal)).directory;
+        if (focusedPath && result.path !== target) result = (await client.list(target, 0, false, signal)).directory;
       } catch (reason) {
-        if (!defaultOnFailure || !(reason instanceof ApiError) || reason.status !== 400) throw reason;
         if (!alive.current || revision !== listRevision.current) return;
-        result = await client.list('');
-        if (alive.current && revision === listRevision.current) setWorkspaceNotice(`无法打开工作空间“${workspace?.name}”，已打开节点默认目录。${reason.message}`);
+        if (!(reason instanceof ApiError) || (reason.status !== 400 && reason.status !== 404)) throw reason;
+        if (focusedPath) result = (await client.list(target, 0, false, signal)).directory;
+        else if (defaultOnFailure) {
+          result = (await client.list('', 0, false, signal)).directory;
+          if (alive.current && revision === listRevision.current) setWorkspaceNotice(`无法打开工作空间“${workspace?.name}”，已打开节点默认目录。${reason.message}`);
+        } else throw reason;
       }
-      while (preserveSelection && !cursor && previousDirectory?.path === result.directory.path && result.directory.entries.length < previousDirectory.entries.length && result.directory.nextCursor !== null) {
+      while (preserveSelection && !cursor && previousDirectory?.path === result.path && result.entries.length < previousDirectory.entries.length && result.nextCursor !== null) {
         if (!alive.current || revision !== listRevision.current) return;
-        const nextCursor = result.directory.nextCursor;
-        const next = await client.list(target, nextCursor);
-        if (next.directory.nextCursor !== null && next.directory.nextCursor <= nextCursor) throw new Error('目录分页位置无效，请重新读取目录');
-        result = { directory: { ...next.directory, entries: [...result.directory.entries, ...next.directory.entries] } };
-        if (!next.directory.entries.length) break;
+        const nextCursor = result.nextCursor;
+        const next = (await client.list(result.path, nextCursor, false, signal)).directory;
+        if (next.nextCursor !== null && next.nextCursor <= nextCursor) throw new Error('目录分页位置无效，请重新读取目录');
+        result = { ...result, nextCursor: next.nextCursor, entries: [...result.entries, ...next.entries] };
+        if (!next.entries.length) break;
       }
       if (!alive.current || revision !== listRevision.current) return;
-      setDirectory((old) => cursor && old?.path === result.directory.path ? { ...result.directory, entries: [...old.entries, ...result.directory.entries] } : result.directory);
-      if (!preserveSelection) setPathInput(result.directory.path);
-      if (!cursor) setSelected(old => preserveSelection ? new Set(result.directory.entries.filter(entry => old.has(entry.path)).map(entry => entry.path)) : new Set());
+      setDirectory(old => cursor && old?.path === result.path ? { ...old, entries: [...old.entries, ...result.entries], nextCursor: result.nextCursor } : result);
+      if (!preserveSelection && !preserveInput && editRevision === pathEditRevision.current) {
+        setPathInput(result.path);
+        pathDirty.current = false;
+      }
+      if (!cursor) setSelected(old => {
+        const focused = result.focusedFile?.path;
+        if (!preserveSelection) return new Set(focused ? [focused] : []);
+        const paths = new Set(result.entries.filter(entry => old.has(entry.path)).map(entry => entry.path));
+        if (focused && old.has(focused)) paths.add(focused);
+        return paths;
+      });
     } catch (reason) { if (alive.current && revision === listRevision.current) setError(formatErrorMessage(reason, '浏览目录')); }
-    finally { if (alive.current && revision === listRevision.current) setLoading(false); }
+    finally {
+      if (browseAbort.current === controller) browseAbort.current = null;
+      if (alive.current && revision === listRevision.current) setLoading(false);
+    }
   }, [client, workspace?.name]);
-  useEffect(() => { if (client) void browse(workspace?.path ?? '', 0, false, Boolean(workspace)); }, [client, browse, workspace]);
+  useEffect(() => {
+    if (!client) return;
+    const preserveInput = pathDirty.current;
+    if (linkedPath) {
+      if (!preserveInput) setPathInput(linkedPath);
+      void browse(linkedPath, { resolveFile: true, preserveInput });
+    } else void browse(workspace?.path ?? '', { defaultOnFailure: Boolean(workspace), preserveInput });
+  }, [client, browse, linkedPath, workspace]);
   function scheduleDirectoryRefresh(target: string) {
     if (currentDirectory.current?.path !== target) return;
     if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current);
     refreshTimer.current = window.setTimeout(() => {
       refreshTimer.current = null;
-      if (alive.current && currentDirectory.current?.path === target) void browse(target, 0, true);
+      if (alive.current && !browseAbort.current && currentDirectory.current?.path === target) void browse(target, { preserveSelection: true });
     }, 150);
   }
   function toggleSelected(filePath: string) {
     setSelected(old => { const next = new Set(old); next.has(filePath) ? next.delete(filePath) : next.add(filePath); return next; });
+  }
+  async function copyEntry(value: string, field: '名称' | '绝对路径') {
+    try {
+      await copyToClipboard(value);
+      if (alive.current) setFeedback({ message: `已复制${field}` });
+    } catch {
+      if (alive.current) setFeedback({ message: `无法复制${field}，请检查浏览器的剪贴板权限`, failed: true });
+    }
   }
   function clearFinishedTransfers() {
     const remaining = rowsRef.current.filter(row => {
@@ -468,7 +530,7 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
     if (!client || !directory) return;
     if (rowsRef.current.length + paths.length > 200 || paths.length > 100) { setError('每批最多 100 项，当前页面最多 200 项记录；清理已结束的传输记录后可继续'); return; }
     const transport = downloadMode;
-    const items = paths.map((filePath) => { const entry = directory.entries.find((item) => item.path === filePath); return { path: filePath, name: entry?.name || filePath, size: entry?.size || 0 }; }).filter((item) => {
+    const items = paths.map((filePath) => { const entry = entries.find((item) => item.path === filePath); return { path: filePath, name: entry?.name || filePath, size: entry?.size || 0 }; }).filter((item) => {
       if (item.size <= NODE_FILE_MAX_BYTES) return true;
       const row = addRow(item.name, 'download', item.size); update(row.key, { message: '失败', error: '文件超过单文件大小限制（最大 1 GiB）' }); return false;
     });
@@ -595,58 +657,140 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
       }
     } catch (reason) { update(row.key, { error: formatErrorMessage(reason, '取消任务') }); }
   }
-  const entries = useMemo(() => [...(directory?.entries || [])].sort((a, b) => {
-    const aDirectory = a.type === 'directory' || a.linkType === 'directory';
-    const bDirectory = b.type === 'directory' || b.linkType === 'directory';
-    return Number(bDirectory) - Number(aDirectory) || a.name.localeCompare(b.name, 'zh-CN', { numeric: true });
-  }), [directory]);
-  const selectable = entries.filter(entry => entry.type === 'file' || entry.linkType === 'file');
-  const allSelected = selectable.length > 0 && selectable.every(entry => selected.has(entry.path));
+  const entries = useMemo(() => {
+    const items = [...(directory?.entries || [])];
+    const file = directory?.focusedFile;
+    if (file && !items.some(entry => entry.path === file.path)) items.push(file);
+    return items.sort((a, b) => {
+      const aDirectory = a.type === 'directory' || a.linkType === 'directory';
+      const bDirectory = b.type === 'directory' || b.linkType === 'directory';
+      return Number(bDirectory) - Number(aDirectory) || a.name.localeCompare(b.name, 'zh-CN', { numeric: true });
+    });
+  }, [directory]);
+  const selectableFiles = entries.filter(downloadable);
+  const selectableFilePaths = new Set(selectableFiles.map(entry => entry.path));
+  const selectedFiles = [...selected].filter(path => selectableFilePaths.has(path));
+  const downloadCount = selectedFiles.length;
+  const allFilesSelected = selectableFiles.length > 0 && selectableFiles.length === downloadCount;
+  const selectedForDeletion = entries.filter((entry): entry is NodeFileEntry & { deleteIdentity: string } => Boolean(entry.deleteIdentity && selected.has(entry.path)));
+  const overDeleteLimit = selectedForDeletion.length > NODE_FILE_DELETE_MAX_ENTRIES;
+  useEffect(() => {
+    if (!manualMode.current.upload) { const mode = directReady ? 'direct' : 'relay'; setUploadMode(mode); uploadChoice.current = mode; }
+    if (!manualMode.current.download) setDownloadMode(directReady && canSaveDirect(downloadCount > 1) ? 'direct' : 'relay');
+  }, [directReady, downloadCount]);
   const uploadDirect: DirectAvailability = directReady ? { state: 'available', reason: '浏览器与节点直接传输' }
     : directSupported === false ? { state: 'unavailable', reason: '节点尚不支持直连' }
     : directSupported === 'failed' ? { state: 'unavailable', reason: '文件页面连接失败，请重新打开' }
     : directReport?.outcome === 'failed' ? { state: 'unavailable', reason: '连接失败，查看连接诊断' }
     : directReport?.outcome === 'closed' ? { state: 'unavailable', reason: '连接已断开，请重新检测' }
     : { state: 'checking', reason: '正在检查节点与网络' };
-  const downloadDirect: DirectAvailability = canSaveDirect(selected.size > 1) ? uploadDirect
-    : { state: 'unavailable', reason: selected.size > 1 && canSaveDirect(false) ? '浏览器不支持选择保存目录' : '浏览器不支持直接保存文件' };
+  const downloadDirect: DirectAvailability = canSaveDirect(downloadCount > 1) ? uploadDirect
+    : { state: 'unavailable', reason: downloadCount > 1 && canSaveDirect(false) ? '浏览器不支持选择保存目录' : '浏览器不支持直接保存文件' };
   return <><header className="node-files-header"><div className="node-files-identity"><span className="node-files-app-icon"><ToolIcon name="folder" /></span><div><h1>{name} · 节点文件</h1><p>远程文件管理 <span>·</span> {directory?.user || '正在连接'} <span>·</span> 单文件最大 1 GiB</p></div></div><span role="status" title={connectionStatus} data-state={connectionStatus === '已连接' ? 'online' : 'connecting'} className="node-tool-connection"><i aria-hidden="true" />{connectionStatus}</span>
     <button type="button" className="node-tool-button node-tool-button-ghost" title="返回控制中心" onClick={returnToControlCenter}><ToolIcon name="back" />返回控制中心</button></header>
     <div className="node-files-workspace">
       <section className="node-file-browser" aria-label="节点目录">
-        <form className="node-files-path" onSubmit={(event: FormEvent) => { event.preventDefault(); void browse(pathInput); }}>
+        <form className="node-files-path" onSubmit={(event: FormEvent) => { event.preventDefault(); void browse(pathInput, { resolveFile: true }); }}>
           <button type="button" className="node-tool-button node-tool-button-icon" aria-label="上级" title="上级目录" disabled={!directory || loading || directory.path === directory.parent} onClick={() => void browse(directory!.parent)}><ToolIcon name="up" /></button>
-          <div className="node-files-path-input"><ToolIcon name="folder" /><input aria-label="节点目录路径" value={pathInput} onChange={event => setPathInput(event.target.value)} placeholder="输入节点上的绝对路径" /></div>
-          <button className="node-tool-button" disabled={!client || loading}>打开</button><button type="button" className="node-tool-button node-tool-button-icon" aria-label="刷新" title="刷新目录" disabled={!directory || loading} onClick={() => void browse(directory!.path, 0, true)}><ToolIcon name="refresh" /></button>
+          <div className="node-files-path-input"><ToolIcon name="folder" /><input aria-label="节点文件或目录路径" value={pathInput}
+            onFocus={event => event.currentTarget.select()} onChange={event => { pathDirty.current = true; pathEditRevision.current++; setPathInput(event.target.value); }}
+            placeholder="输入文件或目录的绝对路径" title="可粘贴文件或目录的绝对路径，按回车定位" autoComplete="off" autoCapitalize="none" spellCheck={false} /></div>
+          <button type="submit" className="node-tool-button" disabled={!client}>定位</button><button type="button" className="node-tool-button node-tool-button-icon" aria-label="刷新" title="刷新目录" disabled={!directory || loading} onClick={() => void browse(directory!.path, { preserveSelection: true })}><ToolIcon name="refresh" /></button>
         </form>
-        <header className="node-panel-heading node-files-toolbar"><div><h2>文件</h2><span>{loading ? '正在读取目录…' : selected.size ? `已选择 ${selected.size} 项` : `${directory?.entries.length || 0} 项`}</span></div>
+        <header className="node-panel-heading node-files-toolbar"><div><h2>文件</h2><span>{loading ? '正在读取目录…' : selected.size ? `已选择 ${selected.size} 项` : `${entries.length} 项`}</span>
+          {mkdirSupported && <button type="button" className="node-tool-button node-create-directory-button" disabled={!client || !directory || loading} onClick={() => setCreateInDirectory(directory!.path)}><ToolIcon name="folderPlus" />新建文件夹</button>}
+        </div>
           <div className="node-files-actions">
             <FileTransferAction direction="upload" mode={uploadMode} direct={uploadDirect} busy={busy}
               disabled={!client || !directory || busy || !!batch || (uploadMode === 'direct' && !directReady)}
               hint={uploadMode === 'direct' && !directReady ? '请重新检测直连，或手动选择中转' : `使用${uploadMode === 'direct' ? '直连' : '中转'}上传到当前目录`}
               onModeChange={mode => { manualMode.current.upload = true; uploadChoice.current = mode; setUploadMode(mode); }}
               onExecute={() => fileInput.current?.click()} />
-            <FileTransferAction direction="download" mode={downloadMode} direct={downloadDirect} count={selected.size}
-              disabled={!client || !selected.size || !!downloadBatch || (downloadMode === 'direct' && downloadDirect.state !== 'available')}
-              hint={!selected.size ? '先从下方列表选择文件' : downloadMode === 'direct' && !canSaveDirect(selected.size > 1) ? '浏览器不支持此保存方式，请选择中转' : downloadMode === 'direct' && !directReady ? '请重新检测直连，或手动选择中转' : downloadMode === 'direct' ? '使用直连下载，选择本地保存位置' : '使用中转下载，由浏览器保存'}
+            <FileTransferAction direction="download" mode={downloadMode} direct={downloadDirect} count={downloadCount}
+              disabled={!client || !downloadCount || !!downloadBatch || (downloadMode === 'direct' && downloadDirect.state !== 'available')}
+              hint={!downloadCount ? '先从下方列表选择文件' : downloadMode === 'direct' && !canSaveDirect(downloadCount > 1) ? '浏览器不支持此保存方式，请选择中转' : downloadMode === 'direct' && !directReady ? '请重新检测直连，或手动选择中转' : downloadMode === 'direct' ? '使用直连下载，选择本地保存位置' : '使用中转下载，由浏览器保存'}
               onModeChange={mode => { manualMode.current.download = true; setDownloadMode(mode); }}
-              onExecute={() => void chooseDownloads([...selected])} />
+              onExecute={() => void chooseDownloads(selectedFiles)} />
+            {deleteSupported && <button type="button" className="node-tool-button node-tool-button-danger"
+              disabled={!client || loading || !directory?.deleteIdentity || !selectedForDeletion.length || overDeleteLimit}
+              onClick={() => {
+                if (directory?.deleteIdentity) setDeleteSelection({ directory: directory.path, directoryIdentity: directory.deleteIdentity, entries: selectedForDeletion });
+              }}><ToolIcon name="trash" />删除所选（{selectedForDeletion.length}）</button>}
           </div>
           <input hidden multiple type="file" ref={fileInput} onChange={(event) => { const files = Array.from(event.target.files || []); event.target.value = ''; void chooseUploads(files); }} />
         </header>
         {error && <p role="alert" className="node-tools-error node-files-error">{error}</p>}
+        {feedback && <p role={feedback.failed ? 'alert' : 'status'} className={`node-files-feedback${feedback.failed ? ' node-tools-error' : ''}`}>{feedback.message}</p>}
+        {deleteSupported && overDeleteLimit && <p className="node-files-feedback">每次可删除 {NODE_FILE_DELETE_MAX_ENTRIES} 项，请减少所选项目。</p>}
         {directory && workspaceNotice && <p className="node-files-error" role="status">{workspaceNotice}</p>}
-        <div className="node-files-list" aria-busy={loading}><table><thead><tr><th className="node-file-check"><input type="checkbox" aria-label="全选当前目录文件" title="全选当前目录文件" checked={allSelected} disabled={!selectable.length} ref={element => { if (element) element.indeterminate = selected.size > 0 && !allSelected; }} onChange={event => setSelected(event.target.checked ? new Set(selectable.map(entry => entry.path)) : new Set())} /></th><th>名称</th><th className="node-file-type">类型</th><th className="node-file-size">大小</th><th className="node-file-date">修改时间</th></tr></thead><tbody>
-          {entries.map(entry => <tr key={entry.path} aria-selected={selected.has(entry.path)} onClick={event => { if (!(event.target as HTMLElement).closest('button, input') && (entry.type === 'file' || entry.linkType === 'file')) toggleSelected(entry.path); }}><td className="node-file-check">{(entry.type === 'file' || entry.linkType === 'file') && <input type="checkbox" aria-label={`选择 ${entry.name}`} checked={selected.has(entry.path)} onChange={() => toggleSelected(entry.path)} />}</td>
-            <td><div className="node-file-name"><ToolIcon name={entry.type === 'directory' || entry.linkType === 'directory' ? 'folder' : 'file'} />{entry.type === 'directory' || entry.linkType === 'directory' ? <button type="button" className="node-tool-text-button" title={entry.path} onClick={() => void browse(entry.path)}>{entry.name}{entry.type === 'symlink' ? ' ↗' : ''}</button> : entry.type === 'file' || entry.linkType === 'file' ? <button type="button" className="node-tool-text-button" title={entry.path} onClick={() => toggleSelected(entry.path)}>{entry.name}{entry.type === 'symlink' ? ' ↗' : ''}</button> : <span title={entry.path}>{entry.name}</span>}</div></td>
-            <td className="node-file-type">{entry.type === 'symlink' ? `软链接（${{ file: '文件', directory: '目录', other: '特殊文件', unavailable: '不可访问' }[entry.linkType || 'unavailable']}）` : { directory: '目录', file: '文件', other: '特殊文件' }[entry.type]}</td><td className="node-file-size">{entry.type === 'file' || entry.linkType === 'file' ? sizeText(entry.size) : '—'}</td><td className="node-file-date">{new Date(entry.modifiedAt).toLocaleString()}</td></tr>)}
-        </tbody></table>{directory && !directory.entries.length && !loading && <div className="node-directory-empty"><ToolIcon name="folder" /><strong>目录为空</strong><span>点击“上传”添加文件</span></div>}</div>
-        <footer className="node-file-browser-footer"><span>{selected.size ? <>{selected.size} 项已选 <button type="button" className="node-tool-text-button" onClick={() => setSelected(new Set())}>取消选择</button></> : '点击文件选择，点击文件夹进入目录'}</span>{directory?.nextCursor !== null && directory?.nextCursor !== undefined && <button type="button" className="node-tool-text-button" disabled={loading} onClick={() => void browse(directory.path, directory.nextCursor!)}>加载更多</button>}</footer>
+        <div className="node-files-list" aria-busy={loading}><table><thead><tr><th className="node-file-check"><input type="checkbox"
+          aria-label="全选当前目录文件" title="全选当前目录文件" checked={allFilesSelected} disabled={!selectableFiles.length}
+          ref={element => { if (element) element.indeterminate = downloadCount > 0 && !allFilesSelected; }}
+          onChange={event => {
+            const checked = event.target.checked;
+            setSelected(old => {
+              const next = new Set([...old].filter(path => !selectableFilePaths.has(path)));
+              if (checked) for (const entry of selectableFiles) next.add(entry.path);
+              return next;
+            });
+          }} /></th><th>名称</th><th className="node-file-type">类型</th><th className="node-file-size">大小</th><th className="node-file-date">修改时间</th></tr></thead><tbody>
+          {entries.map(entry => {
+            const isFolder = entry.type === 'directory' || entry.linkType === 'directory';
+            const selectable = downloadable(entry) || Boolean(deleteSupported && directory?.deleteIdentity && entry.deleteIdentity);
+            const nameLabel = isFolder ? '复制文件夹名' : '复制文件名';
+            return <tr key={entry.path} ref={entry.path === directory?.focusedFile?.path ? focusedRow : undefined} aria-selected={selected.has(entry.path)}
+              onClick={event => { if (selectable && !(event.target as Element).closest('button, input')) toggleSelected(entry.path); }}>
+              <td className="node-file-check">{selectable && <input type="checkbox" aria-label={`选择 ${entry.name}`}
+                checked={selected.has(entry.path)} onChange={() => toggleSelected(entry.path)} />}</td>
+              <td><div className="node-file-name">
+                <ToolIcon name={isFolder ? 'folder' : 'file'} />
+                {isFolder || selectable ? <button type="button" className="node-tool-text-button" title={entry.path}
+                  onClick={() => isFolder ? void browse(entry.path) : toggleSelected(entry.path)}>{entry.name}{entry.type === 'symlink' ? ' ↗' : ''}</button>
+                  : <span title={entry.path}>{entry.name}</span>}
+                <div className="node-file-copy-actions">
+                  <button type="button" className="node-tool-button node-tool-button-ghost" title={nameLabel} aria-label={`${nameLabel} ${entry.name}`}
+                    onClick={() => void copyEntry(entry.name, '名称')}><ToolIcon name="copy" /></button>
+                  <button type="button" className="node-tool-button node-tool-button-ghost" title="复制绝对路径" aria-label={`复制绝对路径 ${entry.name}`}
+                    onClick={() => void copyEntry(entry.path, '绝对路径')}><ToolIcon name="link" /></button>
+                </div>
+              </div></td>
+              <td className="node-file-type">{entry.type === 'symlink' ? `软链接（${{ file: '文件', directory: '目录', other: '特殊文件', unavailable: '不可访问' }[entry.linkType || 'unavailable']}）` : { directory: '目录', file: '文件', other: '特殊文件' }[entry.type]}</td>
+              <td className="node-file-size">{downloadable(entry) ? sizeText(entry.size) : '—'}</td>
+              <td className="node-file-date">{new Date(entry.modifiedAt).toLocaleString()}</td>
+            </tr>;
+          })}
+        </tbody></table>{directory && !entries.length && !loading && <div className="node-directory-empty"><ToolIcon name="folder" /><strong>目录为空</strong><span>点击“上传”添加文件</span></div>}</div>
+        <footer className="node-file-browser-footer"><span>{selected.size ? <>{selected.size} 项已选 <button type="button" className="node-tool-text-button" onClick={() => setSelected(new Set())}>取消选择</button></> : '点击文件选择，点击文件夹进入目录'}</span>{directory?.nextCursor !== null && directory?.nextCursor !== undefined && <button type="button" className="node-tool-text-button" disabled={loading} onClick={() => void browse(directory.path, { cursor: directory.nextCursor! })}>加载更多</button>}</footer>
       </section>
-      <div className="node-files-sidebar"><DirectDiagnosticsPanel status={directStatus + (directReady && !canSaveDirect(selected.size > 1) ? '；当前浏览器不支持直连保存，上传仍可直连' : '')} ready={directReady} report={directReport} onProbe={() => void direct.current?.probe()} probeDisabled={!client || !direct.current || rows.some(row => row.transport === 'direct' && !row.error && row.startedAt && !doneStates.has(row.task?.status || '') && row.task?.status !== 'ready')} />
+      <div className="node-files-sidebar"><DirectDiagnosticsPanel status={directStatus + (directReady && !canSaveDirect(downloadCount > 1) ? '；当前浏览器不支持直连保存，上传仍可直连' : '')} ready={directReady} report={directReport} onProbe={() => void direct.current?.probe()} probeDisabled={!client || !direct.current || rows.some(row => row.transport === 'direct' && !row.error && row.startedAt && !doneStates.has(row.task?.status || '') && row.task?.status !== 'ready')} />
         <TransferPanel rows={rows} onCancel={row => void cancelRow(row)} onDownload={requestDownload} onClearFinished={clearFinishedTransfers} onRetry={(row, transport) => { if (transport === 'relay') setFallback(row); else void retryTransfer(row, transport); }} />
       </div>
     </div>
+    {createInDirectory && client && <CreateDirectoryDialog directory={createInDirectory} onCancel={() => setCreateInDirectory(null)} onCreate={async name => {
+      await client.mkdir(createInDirectory, name);
+      if (!alive.current) return;
+      setCreateInDirectory(null);
+      if (currentDirectory.current?.path === createInDirectory) await browse(createInDirectory, { preserveSelection: true });
+    }} />}
+    {deleteSelection && client && <DeleteEntriesDialog directory={deleteSelection.directory} entries={deleteSelection.entries} onClose={() => setDeleteSelection(null)} onDelete={async () => {
+      try {
+        const result = await client.deleteEntries({
+          directory: deleteSelection.directory,
+          directoryIdentity: deleteSelection.directoryIdentity,
+          entries: deleteSelection.entries.map(entry => ({ name: entry.name, identity: entry.deleteIdentity })),
+        });
+        if (alive.current && !result.failed.length) setFeedback({ message: `已删除 ${result.deleted.length} 项` });
+        return result;
+      } finally {
+        if (alive.current) {
+          const paths = new Set(deleteSelection.entries.map(entry => entry.path));
+          setSelected(old => new Set([...old].filter(entry => !paths.has(entry))));
+          if (!browseAbort.current && currentDirectory.current?.path === deleteSelection.directory) {
+            await browse(deleteSelection.directory, { preserveSelection: true });
+          }
+        }
+      }
+    }} />}
     {batch && <FileConfirmDialog title="确认整批覆盖" onCancel={() => setBatch(null)} actions={<><button type="button" autoFocus className="node-tool-button" onClick={() => setBatch(null)}>取消整批</button><button type="button" className="node-tool-button node-tool-button-primary" onClick={() => startUploads(batch, true)}>确认覆盖并上传整批</button></>}><p>以下同名文件将被覆盖，其他文件一同上传。传输期间请避免编辑这些目标文件。</p><ul>{batch.targets.filter(target => target.existing).map(target => <li key={target.path}>{target.path}</li>)}</ul></FileConfirmDialog>}
     {downloadBatch && <FileConfirmDialog title="确认本地整批覆盖" onCancel={() => setDownloadBatch(null)} actions={<><button type="button" autoFocus className="node-tool-button" onClick={() => setDownloadBatch(null)}>取消整批</button><button type="button" className="node-tool-button node-tool-button-primary" onClick={() => startDirectoryDownloads(downloadBatch)}>确认覆盖并下载整批</button></>}><p>以下本地同名文件将被覆盖，其他文件保存到同一目录。写入前会再次检查文件是否变化。</p><ul>{[...downloadBatch.existing.keys()].map(name => <li key={name}>{name}</li>)}</ul></FileConfirmDialog>}
     {fallback && <FileConfirmDialog title="确认改用中转" onCancel={() => setFallback(null)} actions={<><button type="button" autoFocus className="node-tool-button" onClick={() => setFallback(null)}>返回</button><button type="button" className="node-tool-button node-tool-button-primary" onClick={() => void retryTransfer(fallback, 'relay')}>确认改用中转</button></>}><p>直连已中断。通过控制中心重新传输以下文件，将从头开始。</p><div className="node-file-confirm-file"><ToolIcon name={fallback.direction} /><strong>{fallback.name}</strong><span>{sizeText(fallback.size)}</span></div><p>{fallback.direction === 'download' ? '已选择的保存位置会继续使用。' : '上传会重新检查同名文件，覆盖前需要确认。'}</p></FileConfirmDialog>}

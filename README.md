@@ -200,10 +200,9 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml exec control-
 Agent 需要直接访问本机 Codex、Git 和工作区，因此推荐作为宿主机服务运行，而不是放入容器。登录 Web 后进入“设置 → 节点接入”，可选择并下载匹配系统/CPU 架构/libc 的客户端安装包；该包已经包含编译结果、生产依赖和 PTY 原生模块，无需在节点上执行 `npm install` 或 TypeScript 编译。
 
 ```bash
-cc_agent_archive=controller-center-agent-v0.3.27-linux-x64-glibc.tar.gz
-cc_agent_directory=${cc_agent_archive%.tar.gz}
+cc_agent_archive=controller-center-agent-linux-x64-glibc.tar.gz
 tar -xzf "$cc_agent_archive"
-sudo mv "$cc_agent_directory" /opt/controller-center-agent
+sudo mv controller-center-agent /opt/controller-center-agent
 /opt/controller-center-agent/agent.sh login
 ```
 
@@ -214,8 +213,10 @@ sudo mv "$cc_agent_directory" /opt/controller-center-agent
 
 Agent 的运行用户必须对配置的工作区具有适当权限，并且该用户需要完成所选运行时（Codex 或 Claude Code）的本地登录。`AGENT_DATA_DIR` 不设置时默认使用 `~/.controller-center-agent`，它保存稳定节点身份而不决定默认工作空间；默认工作空间仍由启动目录决定。
 systemd 的 `WorkingDirectory` 决定该节点的默认工作空间；独立包中的示例默认为 `/opt/controller-center-agent`，正式部署时应改成希望交给 Codex 使用的工作目录。
-仓库中的 systemd 示例已在 Agent 启动命令末尾添加 `--yolo --codex-proxy-only`，其中的 `<codex|claude>` 占位符须换成该节点的运行时（保留占位符时拒绝启动）；若节点需要审批和沙箱保护，删除 `--yolo`，若控制中心流量也应使用代理则删除 `--codex-proxy-only`。
+仓库中的 systemd 示例通过 `agent.sh start` 启动，其中的 `<codex|claude>` 占位符须换成该节点的运行时。需要审批时把 `--yolo` 换为 `--safe`；控制中心流量也应使用代理时把 `--codex-proxy-only` 换为 `--all-proxy`。
 客户端运行与注册支持的完整参数列表见 [Agent 客户端命令与配置](docs/agent-cli.md)。
+
+从 v0.3.33 起，通过安装包内的 `agent.sh start` 启动后，可从节点列表顶部的「节点维护」更新 Agent、重启、检查和更新当前运行时的 CLI。节点维护可批量选择在线且有可用更新包的节点。旧节点首次切换时保留原工作目录与 `AGENT_DATA_DIR`。
 
 独立客户端和发布压缩包提供快捷脚本，默认连接本项目的公开控制中心，并以全权限、控制链路直连模式启动：
 

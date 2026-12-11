@@ -233,11 +233,10 @@ run_start() {
     forwarded+=(--codex-proxy-only)
   fi
 
-  if [[ "${forwarded[0]+set}" == set ]]; then
-    exec node "$agent_file" "${forwarded[@]}"
-  else
-    exec node "$agent_file"
+  if [[ -f "$agent_dir/BUILD-INFO.json" && -f "$agent_dir/dist/supervisor.js" ]]; then
+    exec node "$agent_dir/dist/supervisor.js" "${forwarded[@]}"
   fi
+  exec node "$agent_file" "${forwarded[@]}"
 }
 
 show_status() {
@@ -256,7 +255,7 @@ show_status() {
 
   local running=""
   if command -v pgrep >/dev/null 2>&1; then
-    running="$(pgrep -f "$agent_dir/dist/index.js" || true)"
+    running="$(pgrep -f "$agent_dir/dist/(index|supervisor)\.js" || true)"
   fi
   if [[ -n "$running" ]]; then
     local summary="" pid args label
@@ -277,7 +276,18 @@ show_status() {
 
 show_version() {
   require_runtime
-  node -e 'console.log(require(process.argv[1]).version)' "$agent_dir/package.json"
+  node -e '
+    const fs = require("node:fs"), path = require("node:path");
+    const base = require(process.argv[1]).version, data = process.argv[2];
+    const active = [];
+    for (const runtime of ["codex", "claude"]) {
+      try {
+        const { current } = JSON.parse(fs.readFileSync(path.join(data, "agent-updates", runtime, "current.json"), "utf8"));
+        active.push(`${runtime} ${require(path.join(current, "package.json")).version}`);
+      } catch { /* This runtime still uses the launch package. */ }
+    }
+    console.log(active.length ? active.join("\n") : base);
+  ' "$agent_dir/package.json" "$data_dir"
 }
 
 command_name="${1:-help}"

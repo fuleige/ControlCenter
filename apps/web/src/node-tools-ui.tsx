@@ -1,14 +1,21 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import type { NodeFileTaskView, NodeFileTransport } from '@controller-center/protocol';
+import type { NodeFileDeleteResult, NodeFileEntry, NodeFileTaskView, NodeFileTransport } from '@controller-center/protocol';
+import { formatErrorMessage } from './api';
 
 const iconPaths = {
   terminal: ['m5 7 5 5-5 5', 'M13 17h6'],
   folder: ['M3 7V5h6l2 2h10v13H3Z'],
+  folderPlus: ['M3 7V5h6l2 2h10v13H3Z', 'M9 13h6m-3-3v6'],
   file: ['M6 3h8l4 4v14H6Z', 'M14 3v5h4', 'M9 12h6M9 16h6'],
+  copy: ['M9 9h11v11H9Z', 'M15 9V4H4v11h5'],
+  link: ['M10 13a4 4 0 0 0 6 .5l3-3a4 4 0 0 0-5.7-5.7l-1.7 1.7', 'M14 11a4 4 0 0 0-6-.5l-3 3a4 4 0 0 0 5.7 5.7l1.7-1.7'],
+  trash: ['M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7'],
   upload: ['M12 16V3m-5 5 5-5 5 5', 'M4 16v5h16v-5'],
   download: ['M12 3v13m-5-5 5 5 5-5', 'M4 16v5h16v-5'],
   up: ['m6 12 6-6 6 6', 'M12 6v14'],
   refresh: ['M20 7v5h-5', 'M20 12a8 8 0 1 0-2 6'],
+  search: ['M19 11a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z', 'm21 21-4.35-4.35'],
+  wrench: ['M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94Z'],
   arrow: ['M4 12h16m-6-6 6 6-6 6'],
   close: ['m6 6 12 12M6 18 18 6'],
   expand: ['M8 3H3v5M16 3h5v5M21 16v5h-5M3 16v5h5'],
@@ -42,15 +49,86 @@ export interface TransferRow {
 const ended = new Set(['completed', 'failed', 'cancelled']);
 export const transferFinished = (row: TransferRow) => !row.retrying && Boolean(row.error || row.message === '已取消' || ended.has(row.task?.status || ''));
 
-export function FileConfirmDialog({ title, onCancel, children, actions }: {
-  title: string; onCancel: () => void; children: ReactNode; actions: ReactNode;
+export function FileConfirmDialog({ title, onCancel, children, actions, pending = false, className, titleIcon }: {
+  title: string; onCancel: () => void; children: ReactNode; actions: ReactNode; pending?: boolean; className?: string; titleIcon?: keyof typeof iconPaths;
 }) {
   const dialog = useRef<HTMLDialogElement>(null); const titleId = useId();
-  useEffect(() => { const element = dialog.current; element?.showModal(); element?.querySelector<HTMLButtonElement>('footer button')?.focus(); return () => element?.close(); }, []);
-  return <dialog className="node-file-confirm-dialog" ref={dialog} aria-labelledby={titleId} onCancel={event => { event.preventDefault(); onCancel(); }}>
-    <header><h2 id={titleId}>{title}</h2><button type="button" className="node-tool-button node-tool-button-ghost node-tool-button-icon" aria-label="关闭确认窗口" onClick={onCancel}><ToolIcon name="close" /></button></header>
+  useEffect(() => { const element = dialog.current; element?.showModal(); element?.querySelector<HTMLElement>('input:enabled, footer button:enabled')?.focus(); return () => element?.close(); }, []);
+  return <dialog className={className ? `node-file-confirm-dialog ${className}` : 'node-file-confirm-dialog'} ref={dialog} aria-labelledby={titleId} onCancel={event => { event.preventDefault(); if (!pending) onCancel(); }}>
+    <header><h2 id={titleId}>{titleIcon && <span className="node-dialog-title-icon"><ToolIcon name={titleIcon} /></span>}{title}</h2><button type="button" className="node-tool-button node-tool-button-ghost node-tool-button-icon" aria-label="关闭确认窗口" disabled={pending} onClick={onCancel}><ToolIcon name="close" /></button></header>
     <div className="node-file-confirm-content">{children}</div><footer>{actions}</footer>
   </dialog>;
+}
+
+export function CreateDirectoryDialog({ directory, onCancel, onCreate }: {
+  directory: string; onCancel: () => void; onCreate: (name: string) => Promise<void>;
+}) {
+  const formId = useId();
+  const [name, setName] = useState('');
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  return <FileConfirmDialog title="新建文件夹" onCancel={onCancel} pending={pending} actions={<>
+    <button type="button" className="node-tool-button" disabled={pending} onClick={onCancel}>取消</button>
+    <button type="submit" className="node-tool-button node-tool-button-primary" form={formId} disabled={pending || !name}>{pending ? '正在创建…' : '创建'}</button>
+  </>}>
+    <p className="node-create-directory-path" title={directory}>{directory}</p>
+    <form id={formId} className="node-create-directory-form" onSubmit={async event => {
+      event.preventDefault();
+      if (pending) return;
+      setPending(true); setError('');
+      try { await onCreate(name); }
+      catch (reason) { setError(formatErrorMessage(reason, '创建文件夹')); }
+      finally { setPending(false); }
+    }}>
+      <label>文件夹名称<input value={name} onChange={event => setName(event.target.value)} required disabled={pending} maxLength={255} /></label>
+      {error && <p role="alert" className="node-tools-error">{error}</p>}
+    </form>
+  </FileConfirmDialog>;
+}
+
+export function DeleteEntriesDialog({ directory, entries, onClose, onDelete }: {
+  directory: string; entries: readonly NodeFileEntry[]; onClose: () => void; onDelete: () => Promise<NodeFileDeleteResult>;
+}) {
+  const deleting = useRef(false);
+  const [pending, setPending] = useState(false);
+  const [result, setResult] = useState<NodeFileDeleteResult | null>(null);
+  const [error, setError] = useState('');
+  const finished = Boolean(result || error);
+
+  async function submit() {
+    if (deleting.current || finished) return;
+    deleting.current = true;
+    setPending(true);
+    try {
+      const response = await onDelete();
+      if (response.failed.length) setResult(response);
+      else onClose();
+    } catch (reason) {
+      setError(formatErrorMessage(reason, '删除所选项目'));
+    } finally {
+      deleting.current = false;
+      setPending(false);
+    }
+  }
+
+  return <FileConfirmDialog title={finished ? '删除结果' : '确认删除'} titleIcon="trash" onCancel={onClose} pending={pending} actions={<>
+    <button type="button" autoFocus className="node-tool-button" disabled={pending} onClick={onClose}>{finished ? '关闭' : '取消'}</button>
+    {!finished && <button type="button" className="node-tool-button node-tool-button-danger" disabled={pending}
+      onClick={() => void submit()}>{pending ? '正在删除…' : '确认删除'}</button>}
+  </>}>
+    {result ? <>
+      <p role="alert">已删除 {result.deleted.length} 项，{result.failed.length} 项未能完整删除。请查看目录中的剩余内容。</p>
+      <ul>{result.failed.map(item => <li key={item.name}><bdi>{item.name}</bdi> · {item.error}</li>)}</ul>
+    </> : error ? <>
+      <p role="alert">{error}</p>
+      <p>请刷新目录确认实际结果后再重试。</p>
+    </> : <>
+      <p>将永久删除以下 {entries.length} 项。{entries.some(entry => entry.type === 'directory') && '选中的文件夹及其中的全部内容都会被删除。'}</p>
+      <p className="node-create-directory-path" title={directory}>{directory}</p>
+      <ul>{entries.map(entry => <li key={entry.path}><bdi>{entry.name}</bdi>{entry.type === 'directory' ? ' · 文件夹' : entry.type === 'symlink' ? ' · 软链接' : ''}</li>)}</ul>
+      {entries.some(entry => entry.type === 'symlink') && <p className="node-delete-link-note">选中的软链接仅删除链接本身。</p>}
+    </>}
+  </FileConfirmDialog>;
 }
 const phaseLabels: Record<NodeFileTaskView['phase'], string> = {
   'browser-upload': '电脑 → 服务器', 'node-upload': '服务器 → 节点', 'node-download': '节点 → 服务器',

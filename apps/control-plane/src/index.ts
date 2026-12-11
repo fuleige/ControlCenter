@@ -10,6 +10,7 @@ import {
   WORKSPACE_FILE_READ_CAPABILITY,
   FAST_MODE_CAPABILITY,
   ATTACHMENT_CONTEXT_CAPABILITY,
+  agentDownloadName,
   isRecord,
   parseAgentMessage,
   type AgentDurableMessage,
@@ -24,7 +25,8 @@ import { runtimeNodeId } from "@controller-center/protocol/node-identity";
 import { loadConfig } from "./config.js";
 import { fastModeError } from "./conversation-options.js";
 import { findAgentPackage, listAgentPackages } from "./agent-package.js";
-import { AGENT_PACKAGE_SHARED_PATH, agentPackageLogUrl, registerAgentPackageDownloadLinks } from './agent-package-download.js';
+import { AGENT_PACKAGE_SHARED_PATH, AgentPackageDownloadLinks, agentPackageLogUrl, registerAgentPackageDownloadLinks } from './agent-package-download.js';
+import { AgentMaintenance } from './agent-maintenance.js';
 import { NodeTools, NodeToolError } from "./node-tools.js";
 import { AgentConnections } from "./connections.js";
 import { NodeQuotas, QuotaRequestError } from "./node-quota.js";
@@ -294,7 +296,7 @@ app.addHook("onRequest", async (request, reply) => {
   return reply.code(401).send({ error: "登录状态已失效" });
 });
 
-const nodeTools = new NodeTools(app, {
+const nodeTools: NodeTools = new NodeTools(app, {
   directory: path.join(config.dataDirectory, "node-files"), sqlite: database.sqlite, connections,
   publicOrigin: config.publicOrigin,
   allowedOrigins: [...new Set([config.publicOrigin, ...config.corsOrigin.split(",").map((value) => value.trim()).filter((value) => value && value !== "*")])],
@@ -304,8 +306,23 @@ const nodeTools = new NodeTools(app, {
   terminalLimit: Number(process.env.NODE_TERMINAL_LIMIT) || 8,
   fileLimit: Number(process.env.NODE_FILE_CONCURRENCY) || 2,
   stunUrls: process.env.NODE_FILES_STUN_URLS?.split(',').map((value) => value.trim()).filter(Boolean),
+  underMaintenance: nodeId => agentMaintenance.blocksWork(nodeId),
 });
 connections.onDisconnect = (nodeId) => nodeTools.nodeDisconnected(nodeId);
+const packageLinks = new AgentPackageDownloadLinks();
+const agentMaintenance: AgentMaintenance = new AgentMaintenance({
+  connections, directory: config.agentArtifactDirectory, version: agentPackageVersion, links: packageLinks,
+  nodes: () => database.listNodes(),
+  busy: nodeId => nodeTools.hasActiveWork(nodeId) || database.listPendingCommands(nodeId, true).length > 0,
+  settled: job => {
+    if (job.cliVersion) {
+      database.sqlite.prepare('UPDATE nodes SET codex_version = ?, updated_at = ? WHERE id = ?').run(job.cliVersion, now(), job.nodeId);
+      publish('node.updated', job.nodeId);
+    }
+    dispatchPending(job.nodeId);
+  },
+});
+agentMaintenance.register(app);
 
 function enrollmentStatus(record: { expiresAt: string; usedAt: string | null; revokedAt: string | null }): "pending" | "used" | "revoked" | "expired" {
   if (record.usedAt) return "used";
@@ -343,6 +360,7 @@ function commandEnvelope(command: CommandRecord): ControlCommandMessage {
 }
 
 function dispatch(command: CommandRecord): boolean {
+  if (agentMaintenance.blocksWork(command.nodeId)) return false;
   if (command.command.type === "run.start" || command.command.type === "conversation.start") {
     const run = database.getRun(command.command.runId);
     if (!run || ["completed", "failed", "interrupted"].includes(run.status)) {
@@ -743,12 +761,12 @@ app.get<{ Querystring: { target?: string } }>("/api/agent-package", async (reque
   const packages = listAgentPackages(config.agentArtifactDirectory, agentPackageVersion);
   const descriptor = request.query.target ? findAgentPackage(config.agentArtifactDirectory, agentPackageVersion, request.query.target) : packages[0] ?? null;
   return {
-    packages: packages.map(({ filePath: _filePath, ...item }) => ({ ...item, available: true })),
+    packages: packages.map(({ filePath: _filePath, ...item }) => ({ ...item, fileName: agentDownloadName(item.target), available: true })),
     package: descriptor ? {
       available: true,
       target: descriptor.target,
       version: descriptor.version,
-      fileName: descriptor.fileName,
+      fileName: agentDownloadName(descriptor.target),
       size: descriptor.size,
       sha256: descriptor.sha256,
       builtAt: descriptor.builtAt,
@@ -767,16 +785,17 @@ app.get<{ Querystring: { target?: string } }>("/api/agent-package/download", asy
   const packages = listAgentPackages(config.agentArtifactDirectory, agentPackageVersion);
   const descriptor = request.query.target ? findAgentPackage(config.agentArtifactDirectory, agentPackageVersion, request.query.target) : packages[0] ?? null;
   if (!descriptor) return reply.code(404).send({ error: `Agent v${agentPackageVersion} 客户端安装包尚未生成` });
-  reply.header("Cache-Control", "private, no-cache");
+  reply.header("Cache-Control", "private, no-store");
   reply.header("Content-Type", "application/gzip");
   reply.header("Content-Length", String(descriptor.size));
-  reply.header("Content-Disposition", `attachment; filename="${descriptor.fileName}"`);
+  reply.header("Content-Disposition", `attachment; filename="${agentDownloadName(descriptor.target)}"`);
   reply.header("X-Content-Type-Options", "nosniff");
   return reply.send(createReadStream(descriptor.filePath));
 });
 
 registerAgentPackageDownloadLinks(app, {
   directory: config.agentArtifactDirectory, version: agentPackageVersion, publicOrigin: config.publicOrigin,
+  links: packageLinks,
   authorized: (request) => requestHasValidAdminToken(request) || Boolean(authenticatedSession(request, true)),
 });
 
@@ -929,6 +948,8 @@ app.get("/agent/connect", { websocket: true }, (socket: WebSocket, request) => {
       if (!connections.isCurrent(nodeId, socket)) return;
       if (message.type === "agent.nodeTool") {
         nodeTools.handleAgent(nodeId, message);
+      } else if (message.type === "agent.maintenance") {
+        agentMaintenance.receive(nodeId, message);
       } else if (message.type === "agent.heartbeat") {
         if (database.updateHeartbeat(nodeId, message.activeRuns, now())) publish("node.updated", nodeId);
       } else if (message.type === "agent.commandAck") {
@@ -1070,6 +1091,7 @@ app.get<{ Params: { id: string } }>("/api/nodes/:id/quota", async (request, repl
 app.post<{ Params: { id: string }; Body: { refresh?: boolean } }>("/api/nodes/:id/quota", async (request, reply) => {
   const node = database.listNodes().find((candidate) => candidate.id === request.params.id);
   if (!node) return reply.code(404).send({ error: "节点不存在或已被删除" });
+  if (agentMaintenance.blocksWork(node.id)) return reply.code(409).send({ error: "节点正在维护，请稍后再试" });
   try {
     return { quota: await nodeQuotas.read(node, request.body?.refresh === true ? "refresh" : "open") };
   } catch (error) {
@@ -1082,6 +1104,7 @@ app.post<{ Params: { id: string }; Body: { refresh?: boolean } }>("/api/nodes/:i
 app.post<{ Params: { id: string }; Body: { creditId?: string; creditLabel?: string } }>("/api/nodes/:id/quota/reset", async (request, reply) => {
   const node = database.listNodes().find((candidate) => candidate.id === request.params.id);
   if (!node) return reply.code(404).send({ error: "节点不存在或已被删除" });
+  if (agentMaintenance.blocksWork(node.id)) return reply.code(409).send({ error: "节点正在维护，请稍后再试" });
   const creditId = typeof request.body?.creditId === "string" ? request.body.creditId.trim() : "";
   if (!creditId || creditId.length > 256) return reply.code(400).send({ error: "请选择要使用的重置券" });
   try {
@@ -1351,7 +1374,11 @@ app.post<{
         : result.errorCode === "too_large" ? 413
           : result.errorCode === "not_file" ? 422
             : 502;
-    return reply.code(statusCode).send({ error: result.error || "Agent 读取文件失败", code: result.errorCode ?? "read_failed" });
+    return reply.code(statusCode).send({
+      error: result.error || "Agent 读取文件失败",
+      code: result.errorCode ?? "read_failed",
+      details: { nodeId: conversation.nodeId, path: result.path && result.path.length <= 4096 ? result.path : undefined },
+    });
   }
   if (!result.path || result.path.length > 4096
     || !result.name || result.name.length > 1024
@@ -2347,6 +2374,7 @@ const commandRetryTimer = setInterval(() => {
 let shuttingDown = false;
 
 async function shutdown(signal: string): Promise<void> {
+  agentMaintenance.close();
   if (shuttingDown) return;
   shuttingDown = true;
   app.log.info({ signal }, "Shutting down control plane");

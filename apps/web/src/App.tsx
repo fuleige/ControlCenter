@@ -16,7 +16,10 @@ import {
   type RefObject,
 } from "react";
 import { NodeToolButtons, openNodeTerminal } from "./NodeToolButtons";
+import { AgentMaintenanceDialog } from "./AgentMaintenanceDialog";
+import { nodeFilesPath } from "./node-tools-api";
 import { ToolIcon } from "./node-tools-ui";
+import { copyToClipboard } from "./clipboard";
 import { ChatAttachmentPreview } from "./ChatAttachmentPreview";
 import { NodeQuotaDialog } from "./NodeQuotaDialog";
 import { runtimeDefaults, runtimeLabel, supportsFastMode } from "./conversation-options";
@@ -537,29 +540,6 @@ export function normalizeMathMarkdown(source: string): string {
     }
     return normalized;
   }).join("\n");
-}
-
-async function copyToClipboard(value: string): Promise<void> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(value);
-      return;
-    }
-  } catch {
-    // Remote HTTP pages can deny the Clipboard API, so keep a DOM fallback.
-  }
-  const input = document.createElement("textarea");
-  input.value = value;
-  input.setAttribute("readonly", "");
-  input.style.position = "fixed";
-  input.style.opacity = "0";
-  document.body.appendChild(input);
-  input.select();
-  try {
-    if (!document.execCommand("copy")) throw new Error("浏览器不允许复制");
-  } finally {
-    input.remove();
-  }
 }
 
 export function previewLineNumberText(source: string): string {
@@ -1243,6 +1223,7 @@ interface WorkspaceFileOpenFailure {
   message: string;
   path: string;
   hint?: string;
+  nodeFilesHref?: string;
 }
 
 function workspaceFileDisplayName(filePath: string): string {
@@ -1260,12 +1241,6 @@ function describeWorkspaceFileOpenFailure(reason: unknown, filePath: string): Wo
     path: filePath,
     hint: "请确认文件名、相对路径及字母大小写是否正确。",
   };
-  if (code === "too_large") return {
-    title: "文件过大",
-    message: `“${name}”超过当前 8 MB 的在线预览上限。`,
-    path: filePath,
-    hint: "请缩小文件后重试，或在 Agent 所在机器上直接查看。",
-  };
   if (code === "forbidden") return {
     title: "无权读取文件",
     message: `Agent 无法读取“${name}”。`,
@@ -1276,7 +1251,7 @@ function describeWorkspaceFileOpenFailure(reason: unknown, filePath: string): Wo
     title: "目标不是文件",
     message: `“${name}”指向的不是普通文件。`,
     path: filePath,
-    hint: "请选择具体文件，而不是目录或设备。",
+    hint: "如果目标是文件夹，可以在节点文件中打开。",
   };
   if (code === "agent_offline") return {
     title: "Agent 当前离线",
@@ -1313,6 +1288,48 @@ function describeWorkspaceFileOpenFailure(reason: unknown, filePath: string): Wo
     path: filePath,
     hint: "请确认 Agent 在线、文件路径正确且当前用户拥有读取权限。",
   };
+}
+
+const workspaceFileNodeFallback = new Set([
+  "not_file", "not_found", "forbidden", "agent_upgrade_required", "base_file_expired",
+  "agent_file_read_unavailable", "read_failed", "invalid_agent_file", "workspace_file_rate_limited",
+]);
+
+async function workspaceFileOpenFailure(
+  error: unknown, referencePath: string, fullPath: string, conversationId: string, baseFileId?: string,
+): Promise<WorkspaceFileOpenFailure> {
+  if (!(error instanceof ApiError)) return describeWorkspaceFileOpenFailure(error, fullPath);
+  const tooLarge = error.code === "too_large" || error.status === 413;
+  if (!tooLarge && !workspaceFileNodeFallback.has(error.code ?? "") && ![502, 503, 504].includes(error.status ?? 0)) {
+    return describeWorkspaceFileOpenFailure(error, fullPath);
+  }
+  const details = error.details as { nodeId?: unknown; path?: unknown } | undefined;
+  let nodeId = typeof details?.nodeId === "string" ? details.nodeId : "";
+  let path = typeof details?.path === "string" && details.path.startsWith("/") ? details.path : fullPath;
+  try {
+    if (!path.startsWith("/") && baseFileId) {
+      const base = await getWorkspaceFile(baseFileId);
+      if (base.conversationId === conversationId) path = resolveWorkspaceFilePath(referencePath, workspaceFileDirectory(base.path));
+    }
+    if (!nodeId || (!path.startsWith("/") && !baseFileId)) {
+      const { conversation } = await getConversation(conversationId, { messageLimit: 1 });
+      nodeId = conversation.nodeId;
+      if (!path.startsWith("/") && !baseFileId) {
+        const workspace = (await listNodeWorkspaces(nodeId)).find(candidate => candidate.id === conversation.workspaceId);
+        if (workspace) path = resolveWorkspaceFilePath(referencePath, workspace.path);
+      }
+    }
+  } catch { /* Keep the preview error and any location already known. */ }
+  const openParent = error.code === "not_found" || error.code === "forbidden";
+  const target = !path.startsWith("/") ? "" : openParent ? workspaceFileDirectory(path).replace(/\/$/u, "") || "/" : path;
+  const nodeFilesHref = nodeId && target ? nodeFilesPath(nodeId, target) : undefined;
+  const failure = tooLarge ? {
+    title: "文件过大",
+    message: `“${workspaceFileDisplayName(path)}”超过当前 8 MiB 的在线预览上限。`,
+    path,
+    hint: "可在对应节点的文件管理中下载。",
+  } : describeWorkspaceFileOpenFailure(error, path);
+  return { ...failure, nodeFilesHref, ...(openParent && nodeFilesHref && { hint: "可以前往节点文件查看所在目录。" }) };
 }
 
 function blobDataUrl(blob: Blob): Promise<string> {
@@ -1522,7 +1539,7 @@ function WorkspaceFileOpeningPage() {
     openingStarted.current = true;
     void openWorkspaceFile(conversationId, reference.path, baseFileId)
       .then((descriptor) => window.location.replace(workspaceFilePreviewPath(descriptor, reference)))
-      .catch((reason) => setFailure(describeWorkspaceFileOpenFailure(reason, fullPath)));
+      .catch(async (reason: unknown) => setFailure(await workspaceFileOpenFailure(reason, reference.path, fullPath, conversationId, baseFileId)));
   }, [failure, fullPath, parameters]);
 
   return (
@@ -1534,7 +1551,10 @@ function WorkspaceFileOpeningPage() {
         <p>{failure.message}</p>
         <WorkspaceFilePath path={failure.path} className="workspace-file-failure-path" />
         {failure.hint && <small className="workspace-file-failure-hint">{failure.hint}</small>}
-        <button type="button" onClick={() => window.close()}>关闭标签页</button>
+        <div className="workspace-file-failure-actions">
+          {failure.nodeFilesHref && <a href={failure.nodeFilesHref}><ToolIcon name="folder" />前往节点文件</a>}
+          <button type="button" onClick={() => window.close()}>关闭标签页</button>
+        </div>
       </section> : <WorkspaceFileLoadingCard path={fullPath} />}
     </main>
   );
@@ -1817,9 +1837,12 @@ function NodePanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [quotaNodeId, setQuotaNodeId] = useState<string | null>(null);
+  const [maintenanceOpen, setMaintenanceOpen] = useState(false);
   const closeQuota = useCallback(() => setQuotaNodeId(null), []);
+  const closeMaintenance = useCallback(() => setMaintenanceOpen(false), []);
   const quotaNode = quotaNodeId ? nodes.find((node) => node.id === quotaNodeId) ?? null : null;
   useBackLayer(quotaNode !== null, closeQuota, BackLayer.dialog);
+  useBackLayer(maintenanceOpen, closeMaintenance, BackLayer.dialog);
 
   async function saveName(event: FormEvent, node: NodeRecord) {
     event.preventDefault();
@@ -1842,11 +1865,6 @@ function NodePanel({
         <div className="brand-mark">CC</div>
         <div className="brand-copy"><strong>Controller Center</strong><span>Codex / Claude 节点控制台</span></div>
       </div>
-      <div className="mobile-pane-title">
-        <span>切换节点</span>
-        <small>{nodes.filter((node) => node.status === "online").length} 在线</small>
-        <button className="icon-button" type="button" onClick={onCloseMobile} aria-label="收起节点列表">×</button>
-      </div>
       <button
         className="sidebar-toggle node-toggle"
         type="button"
@@ -1856,7 +1874,14 @@ function NodePanel({
       >
         {collapsed ? "›" : "‹"}
       </button>
-      <div className="pane-heading" title={`${navigationShortcut} + ← / → 切换节点`}><span>节点</span><small>{nodes.filter((node) => node.status === "online").length} 在线</small></div>
+      <div className="pane-heading node-list-heading">
+        <div className="node-list-heading-label" title={`${navigationShortcut} + ← / → 切换节点`}>
+          <span>节点</span><small>{nodes.filter((node) => node.status === "online").length} 在线</small>
+        </div>
+        <button className="node-tool-button node-maintenance-entry" type="button" title="节点维护" aria-label="节点维护"
+          disabled={!nodes.length} onClick={() => setMaintenanceOpen(true)}><ToolIcon name="wrench" /><span>节点维护</span></button>
+        <button className="icon-button node-list-mobile-close" type="button" onClick={onCloseMobile} aria-label="收起节点列表"><ToolIcon name="close" /></button>
+      </div>
       <div className="node-list">
         {nodes.map((node) => {
           const nodeAttention = nodeUnreadCounts[node.id] ?? 0;
@@ -1939,6 +1964,7 @@ function NodePanel({
         )})}
         {nodes.length === 0 && <div className="empty compact">还没有 Agent 注册到控制中心。</div>}
       </div>
+      {maintenanceOpen && <AgentMaintenanceDialog nodes={nodes} close={closeMaintenance} />}
       {quotaNode && <NodeQuotaDialog key={quotaNode.id} node={quotaNode} onClose={closeQuota} onQuota={onQuota} />}
       <div className="node-footer">
         <button type="button" onClick={onOpenSwitcher} title="快速切换节点或会话"><SearchIcon /><span>快速切换</span><kbd>⌘K</kbd></button>

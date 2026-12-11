@@ -168,6 +168,11 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   white-space: nowrap;
 }
 .pane-heading small { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; }
+.node-list-heading { gap: 8px; flex: 0 0 auto; }
+.node-maintenance-entry { min-height: 32px; padding: 4px 8px; color: var(--accent); white-space: nowrap; }
+.node-maintenance-entry > span { color: inherit; font-size: 11px; font-weight: 650; }
+.node-maintenance-entry > svg { width: 15px; height: 15px; }
+.node-list-heading .node-list-mobile-close { display: none; }
 
 .node-list, .conversation-list {
   flex: 1;
@@ -1595,7 +1600,10 @@ button.message-attachment:hover { border-color: #9ebbef; background: #fff; color
   background: #f8fafc;
 }
 .workspace-file-failure-hint { display: block; max-width: 520px; margin-top: 10px; color: #7c899c; line-height: 1.6; }
-.workspace-file-loading-failed button { min-height: 34px; margin-top: 20px; padding: 0 15px; border: 1px solid #d6deea; border-radius: 8px; background: #fff; color: #475467; font-size: 10px; font-weight: 700; cursor: pointer; }
+.workspace-file-failure-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 20px; }
+.workspace-file-failure-actions button, .workspace-file-failure-actions a { display: inline-flex; align-items: center; min-height: 34px; padding: 0 15px; border: 1px solid #d6deea; border-radius: 8px; background: #fff; color: #475467; font-size: 11px; font-weight: 700; cursor: pointer; }
+.workspace-file-failure-actions a { border-color: var(--accent); background: var(--accent); color: #fff; text-decoration: none; }
+.workspace-file-failure-actions .node-tool-icon { width: 15px; height: 15px; margin-inline-end: 6px; }
 .workspace-file-state { height: 100%; min-height: 180px; display: flex; align-items: center; justify-content: center; gap: 9px; color: var(--muted); font-size: 11px; text-align: center; }
 .workspace-file-state .loading-spinner { width: 18px; height: 18px; margin: 0; border-width: 2px; }
 .workspace-file-error { margin: 12px; padding: 12px 14px; border: 1px solid #efb6b0; border-radius: 9px; background: var(--danger-soft); color: var(--danger); font-size: 11px; line-height: 1.6; }
@@ -2095,13 +2103,16 @@ button.message-attachment:hover { border-color: #9ebbef; background: #fff; color
 @media (min-width: 841px) {
   .layout.nodes-collapsed .brand { justify-content: center; padding-inline: 10px; }
   .layout.nodes-collapsed .brand-copy,
-  .layout.nodes-collapsed .nodes-pane > .pane-heading,
+  .layout.nodes-collapsed .node-list-heading-label,
+  .layout.nodes-collapsed .node-maintenance-entry > span,
   .layout.nodes-collapsed .node-main,
   .layout.nodes-collapsed .node-load,
   .layout.nodes-collapsed .node-row-actions,
   .layout.nodes-collapsed .node-rename,
   .layout.nodes-collapsed .agent-hint { display: none; }
   .layout.nodes-collapsed .node-list { padding: 10px; }
+  .layout.nodes-collapsed .node-list-heading { min-height: 50px; justify-content: center; padding: 7px; }
+  .layout.nodes-collapsed .node-maintenance-entry { width: 34px; padding-inline: 0; }
   /* The collapsed rail has no room for node tools; phones always show them. */
   .layout.nodes-collapsed .node-tool-buttons { display: none; }
   .layout.nodes-collapsed .node-entry-with-tools { margin-bottom: 4px; border-color: transparent; background: transparent; }
@@ -2195,9 +2206,9 @@ button.message-attachment:hover { border-color: #9ebbef; background: #fff; color
     border-right: 1px solid var(--border) !important;
     box-shadow: 18px 0 44px rgb(15 23 42 / 18%);
   }
-  .nodes-pane > .pane-heading { display: none; }
-  .nodes-pane .mobile-pane-title small { color: var(--muted); font-size: 11px; font-weight: 500; }
-  .nodes-pane .mobile-pane-title .icon-button { margin-left: auto; font-size: 20px; }
+  .nodes-pane > .node-list-heading { justify-content: flex-start; padding: 8px 12px; background: var(--surface); }
+  .node-list-heading .node-maintenance-entry { margin-left: auto; }
+  .node-list-heading .node-list-mobile-close { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; }
   .mobile-switch-node { margin-left: auto; min-height: 32px; padding: 0 10px; display: inline-flex !important; align-items: center; gap: 5px; border: 1px solid var(--border); border-radius: 8px; background: #fff; color: #475467; font-size: 11px; font-weight: 600; cursor: pointer; }
   .mobile-switch-node svg { width: 14px; height: 14px; fill: currentColor; }
   .mobile-select-node { display: inline-flex !important; margin-top: 18px; padding-inline: 22px; }

@@ -23,7 +23,8 @@ function fixture() {
 
 describe('temporary Agent package downloads', () => {
   it('requires administrator authorization to issue links and preserves the selected platform', async () => {
-    const { app, issue, mac } = fixture();
+    const { app, issue } = fixture();
+    const downloadName = 'controller-center-agent-darwin-arm64.tar.gz';
     try {
       expect((await app.inject({ method: 'POST', url: '/api/agent-package/download-link', payload: { target: 'darwin-arm64' } })).statusCode).toBe(401);
       expect((await issue('darwin-x64')).statusCode).toBe(404);
@@ -31,25 +32,25 @@ describe('temporary Agent package downloads', () => {
       const response = await issue('darwin-arm64'); expect(response.statusCode).toBe(200);
       expect(response.body).not.toContain('private-admin-token');
       const link = response.json<{ url: string; expiresAt: string; fileName: string }>();
-      expect(link.fileName).toBe(mac); expect(new URL(link.url).origin).toBe('https://center.example');
+      expect(link.fileName).toBe(downloadName); expect(new URL(link.url).origin).toBe('https://center.example');
       expect(Date.parse(link.expiresAt)).toBeGreaterThan(Date.now());
       const download = await app.inject(new URL(link.url).pathname);
       expect(download.statusCode).toBe(200); expect(download.body).toBe('mac-package');
-      expect(download.headers['content-disposition']).toBe(`attachment; filename="${mac}"`);
+      expect(download.headers['content-disposition']).toBe(`attachment; filename="${downloadName}"`);
       expect(download.headers['cache-control']).toContain('no-store');
       expect((await app.inject({ method: 'HEAD', url: new URL(link.url).pathname })).body).toBe('');
       expect((await app.inject(new URL(link.url).pathname)).body).toBe('mac-package');
     } finally { await app.close(); }
   });
   it('rejects tampering, another filename, expired links and links issued by an earlier process', async () => {
-    const { app, issue, linux, links, expire } = fixture();
+    const { app, issue, links, expire } = fixture();
     try {
       const { url } = (await issue('darwin-arm64')).json<{ url: string }>();
       const pathname = new URL(url).pathname; const parts = pathname.split('/');
       const ticket = parts[4]!;
       expect(links.read(ticket)?.target).toBe('darwin-arm64');
       expect(new AgentPackageDownloadLinks().read(ticket)).toBeNull();
-      expect((await app.inject(pathname.replace(parts.at(-1)!, linux))).statusCode).toBe(410);
+      expect((await app.inject(pathname.replace(parts.at(-1)!, 'controller-center-agent-linux-x64-glibc.tar.gz'))).statusCode).toBe(410);
       const forged = `${ticket[0] === 'a' ? 'b' : 'a'}${ticket.slice(1)}`;
       expect((await app.inject(pathname.replace(ticket, forged))).statusCode).toBe(410);
       expect((await app.inject(pathname.replace(ticket, 'invalid'))).statusCode).toBe(410);

@@ -7,9 +7,9 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { NODE_FILES_CAPABILITY, NODE_FILES_DIRECT_CAPABILITY, TERMINAL_PTY_CAPABILITY, type NodeToolEvent, type ControlNodeToolMessage } from '@controller-center/protocol';
+import { NODE_FILES_CAPABILITY, NODE_FILES_DELETE_CAPABILITY, NODE_FILES_DIRECT_CAPABILITY, NODE_FILES_MKDIR_CAPABILITY, TERMINAL_PTY_CAPABILITY, type NodeToolEvent, type ControlNodeToolMessage } from '@controller-center/protocol';
 import { AgentConnections } from '../apps/control-plane/src/connections.js';
-import { NodeTools } from '../apps/control-plane/src/node-tools.js';
+import { NodeToolError, NodeTools } from '../apps/control-plane/src/node-tools.js';
 import { NodeFiles } from '../apps/agent/src/node-files.js';
 import { NodeTerminals } from '../apps/agent/src/node-terminals.js';
 import { OutboundNetwork } from '../apps/agent/src/outbound-network.js';
@@ -17,6 +17,10 @@ import { OutboundNetwork } from '../apps/agent/src/outbound-network.js';
 export async function nodeToolsHarness(options: { leaseMs?: number; quotaBytes?: number; fileLimit?: number; webDirectory?: string; direct?: boolean; stunUrls?: string[] | undefined } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'cc-node-tools-'));
   const app = Fastify();
+  app.setErrorHandler((error, request, reply) => {
+    if (!(error instanceof NodeToolError)) throw error;
+    return reply.code(error.statusCode).send({ error: error.message, requestId: request.id });
+  });
   await app.register(websocket);
   app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer', bodyLimit: 2 * 1024 ** 2 }, (_req, body, done) => done(null, body));
   const sqlite = new DatabaseSync(path.join(directory, 'tasks.db'));
@@ -28,7 +32,8 @@ export async function nodeToolsHarness(options: { leaseMs?: number; quotaBytes?:
   };
   let tools: NodeTools;
   app.get('/test/agent', { websocket: true }, (socket) => {
-    connections.set('node', 'boot', socket, [NODE_FILES_CAPABILITY, TERMINAL_PTY_CAPABILITY, ...(options.direct ? [NODE_FILES_DIRECT_CAPABILITY] : [])]);
+    connections.set('node', 'boot', socket, [NODE_FILES_CAPABILITY, NODE_FILES_MKDIR_CAPABILITY, TERMINAL_PTY_CAPABILITY,
+      ...('deleteEntries' in Files.prototype ? [NODE_FILES_DELETE_CAPABILITY] : []), ...(options.direct ? [NODE_FILES_DIRECT_CAPABILITY] : [])]);
     tools.nodeConnected('node');
     socket.on('message', (raw) => { if (connections.isCurrent('node', socket)) tools.handleAgent('node', JSON.parse(raw.toString())); });
     socket.on('close', () => connections.remove('node', socket));

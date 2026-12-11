@@ -40,6 +40,7 @@ interface ApiErrorOptions {
   status?: number;
   code?: string | null;
   requestId?: string | null;
+  details?: unknown;
   cause?: unknown;
 }
 
@@ -50,6 +51,7 @@ export class ApiError extends Error {
   readonly method: string;
   readonly path: string;
   readonly requestId: string | null;
+  readonly details: unknown;
 
   constructor(message: string, options: ApiErrorOptions) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
@@ -60,10 +62,11 @@ export class ApiError extends Error {
     this.method = options.method;
     this.path = options.path;
     this.requestId = options.requestId ?? null;
+    this.details = options.details;
   }
 }
 
-type ApiResponseBody<T> = T & { error?: unknown; code?: unknown; requestId?: unknown };
+type ApiResponseBody<T> = T & { error?: unknown; code?: unknown; requestId?: unknown; details?: unknown };
 
 function requestMethod(init?: RequestInit): string {
   return (init?.method ?? "GET").toUpperCase();
@@ -155,6 +158,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     method,
     path,
     requestId: responseRequestId(response, body),
+    details: body?.details,
   });
   return body as T;
 }

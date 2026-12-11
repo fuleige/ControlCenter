@@ -7,7 +7,7 @@ const archiveArgument = process.argv[2];
 if (!archiveArgument || process.argv.length !== 3) throw new Error("Usage: node scripts/verify-agent-package.mjs <Agent archive.tar.gz>");
 const archive = path.resolve(archiveArgument);
 const releaseName = path.basename(archive).replace(/\.tar\.gz$/, "");
-if (!/^controller-center-agent-v[0-9A-Za-z.+-]+-(linux-(x64|arm64)-(glibc|musl)|darwin-(x64|arm64))\.tar\.gz$/.test(path.basename(archive))) {
+if (!/^controller-center-agent(?:-v[0-9A-Za-z.+-]+)?-(linux-(x64|arm64)-(glibc|musl)|darwin-(x64|arm64))\.tar\.gz$/.test(path.basename(archive))) {
   throw new Error("Expected a platform-specific Agent archive");
 }
 const temporary = mkdtempSync(path.join(os.tmpdir(), "controller-center-agent-verification-"));
@@ -20,11 +20,13 @@ function run(command, arguments_, cwd) {
 
 try {
   run("tar", ["-xzf", archive, "-C", temporary]);
-  const directory = path.join(temporary, releaseName);
+  const directory = ['controller-center-agent', releaseName].map(name => path.join(temporary, name)).find(existsSync);
+  if (!directory) throw new Error('Agent archive has no package root');
   const buildInfoPath = path.join(directory, "BUILD-INFO.json");
   const buildInfo = JSON.parse(readFileSync(buildInfoPath, "utf8"));
   const packageInfo = JSON.parse(readFileSync(path.join(directory, "package.json"), "utf8"));
-  if (releaseName !== `controller-center-agent-v${packageInfo.version}-${buildInfo.target}` || packageInfo.version !== buildInfo.version) {
+  const expectedNames = [`controller-center-agent-v${packageInfo.version}-${buildInfo.target}`, `controller-center-agent-${buildInfo.target}`];
+  if (!expectedNames.includes(releaseName) || packageInfo.version !== buildInfo.version) {
     throw new Error("Archive name, package version and build target do not agree");
   }
   accessSync(path.join(directory, "agent.sh"), constants.X_OK);

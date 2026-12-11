@@ -23,6 +23,7 @@ export type WorkspaceFileReadResult =
       ok: false;
       errorCode: WorkspaceFileReadErrorCode;
       error: string;
+      path?: string;
     };
 
 const mediaTypes = new Map<string, string>([
@@ -161,8 +162,8 @@ function isForbiddenPath(candidate: string): boolean {
   return ["/proc", "/sys", "/dev"].some((root) => isWithin(root, candidate));
 }
 
-function failure(errorCode: WorkspaceFileReadErrorCode, error: string): WorkspaceFileReadResult {
-  return { ok: false, errorCode, error };
+function failure(errorCode: WorkspaceFileReadErrorCode, error: string, path?: string): WorkspaceFileReadResult {
+  return { ok: false, errorCode, error, ...(path ? { path } : {}) };
 }
 
 export function readWorkspaceFile(input: WorkspaceFileReadInput): WorkspaceFileReadResult {
@@ -183,11 +184,11 @@ export function readWorkspaceFile(input: WorkspaceFileReadInput): WorkspaceFileR
     const canonicalPath = realpathSync(candidate);
     if (isForbiddenPath(canonicalPath)) return failure("forbidden", "不允许访问系统设备或虚拟文件目录");
     const stats = statSync(canonicalPath);
-    if (!stats.isFile()) return failure("not_file", "目标路径不是普通文件");
-    if (stats.size > input.maxBytes) return failure("too_large", `文件超过 ${input.maxBytes} 字节的预览限制`);
+    if (!stats.isFile()) return failure("not_file", "目标路径不是普通文件", canonicalPath);
+    if (stats.size > input.maxBytes) return failure("too_large", `文件超过 ${input.maxBytes} 字节的预览限制`, canonicalPath);
     accessSync(canonicalPath, constants.R_OK);
     const content = readFileSync(canonicalPath);
-    if (content.byteLength > input.maxBytes) return failure("too_large", `文件超过 ${input.maxBytes} 字节的预览限制`);
+    if (content.byteLength > input.maxBytes) return failure("too_large", `文件超过 ${input.maxBytes} 字节的预览限制`, canonicalPath);
     return {
       ok: true,
       path: canonicalPath,

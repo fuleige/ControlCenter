@@ -11,7 +11,7 @@ export function agentPackageVersion(packagePath: string | URL = new URL("../pack
   return info.version;
 }
 
-function currentRuntime(): PackageRuntime {
+export function currentRuntime(): PackageRuntime {
   const report = process.report.getReport() as { header: { glibcVersionRuntime?: string } };
   const libc = process.platform === "linux" ? (report.header.glibcVersionRuntime ? "glibc" : "musl") : null;
   return {

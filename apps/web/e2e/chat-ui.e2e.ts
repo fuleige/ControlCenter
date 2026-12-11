@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
+import type { AgentMaintenanceJob } from "@controller-center/protocol";
 
 const webVersion = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
 const now = "2026-09-10T00:00:00.000Z";
@@ -223,7 +224,9 @@ async function mockControlCenter(page: Page, options: {
         return;
       }
       if (request.path === "huge.bin") {
-        await route.fulfill({ status: 413, json: { error: "文件超过 8388608 字节的预览限制", code: "too_large" } });
+        await route.fulfill({ status: 413, json: { error: "文件超过 8388608 字节的预览限制", code: "too_large",
+          details: { nodeId: node.id, path: "/home/ubuntu/documents/实际目录/large #?.bin" },
+        } });
         return;
       }
       const tsv = request.path === "data.tsv";
@@ -516,6 +519,67 @@ async function mockUiStream(page: Page) {
   };
 }
 
+test("节点维护入口固定在节点列表顶部并支持批量更新", async ({ page }) => {
+  await mockControlCenter(page, { unopenedNode: true });
+  const capabilities = ["agent_maintenance_v1", "agent_update_target:linux-x64-glibc"];
+  const first = { ...node, agentVersion: "0.3.33", activeRuns: 0, capabilities };
+  const second = { ...first, id: "another-node", name: "另一台节点", machineId: "another-node", runtime: "claude" };
+  const offline = { ...first, id: "offline-node", name: "离线节点", status: "offline" };
+  await page.route("**/api/nodes", route => route.fulfill({ json: { data: [first, second, offline] } }));
+  let jobs: AgentMaintenanceJob[] = [];
+  await page.route("**/api/agent-maintenance", async route => {
+    if (route.request().method() === "POST") {
+      const { action, nodeIds } = route.request().postDataJSON() as { action: AgentMaintenanceJob["action"]; nodeIds: string[] };
+      expect(action).toBe("update-agent");
+      expect(nodeIds).toEqual([first.id, second.id]);
+      jobs = nodeIds.map(nodeId => ({ id: `job-${nodeId}`, nodeId, action, phase: "working" }));
+      await route.fulfill({ status: 202, json: { jobs } });
+    } else await route.fulfill({ json: { version: "0.3.34", targets: ["linux-x64-glibc"], jobs } });
+  });
+
+  await page.goto("/");
+  if ((page.viewportSize()?.width ?? 1440) <= 840) await page.getByRole("button", { name: "切换节点", exact: true }).click();
+  const entry = page.getByRole("button", { name: "节点维护", exact: true });
+  await expect(entry).toHaveCount(1);
+  await expect(page.locator('.node-list-heading').getByRole("button", { name: "节点维护", exact: true })).toBeVisible();
+  await expect(page.locator('.node-list').getByRole("button", { name: "节点维护", exact: true })).toHaveCount(0);
+  await entry.click();
+  const dialog = page.getByRole("dialog", { name: "节点维护" });
+  const offlineRow = dialog.locator('article').filter({ hasText: '离线节点' });
+  await expect(offlineRow.getByText('离线', { exact: true })).toBeVisible();
+  await expect(offlineRow.getByRole('button')).toHaveCount(0);
+  await expect(dialog.locator('.agent-maintenance-runtime svg')).toHaveCount(3);
+  const firstRow = dialog.locator('article').filter({ hasText: first.name });
+  for (const action of ['更新 Agent', '重启 Agent', '检查版本', '更新 Codex']) {
+    await expect(firstRow.getByRole('button', { name: action, exact: true }).locator('svg')).toBeVisible();
+  }
+  expect(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await dialog.getByRole("checkbox", { name: "全选可更新节点" }).check();
+  await dialog.getByRole("button", { name: "批量更新 Agent（2）" }).click();
+  await expect(dialog.getByRole("status").filter({ hasText: "已下发，等待节点回报" })).toHaveCount(2);
+  const timeline = [
+    { step: "queued", at: now }, { step: "working", at: now }, { step: "downloading", at: now },
+  ] as const;
+  jobs = jobs.map(job => job.nodeId === first.id
+    ? { ...job, events: [...timeline], download: { receivedBytes: 1024, totalBytes: 4096, route: "forced-direct" } }
+    : job);
+  await expect(firstRow.getByRole("progressbar", { name: "Agent 安装包下载进度" })).toHaveAttribute("value", "1024");
+  await expect(firstRow.getByText("1.0 KiB / 4.0 KiB · 25%")).toBeVisible();
+  await expect(firstRow.getByText("直连控制中心（启动参数）")).toBeVisible();
+  await firstRow.getByText("维护日志", { exact: true }).click();
+  await expect(firstRow.getByRole("listitem").filter({ hasText: "等待执行" })).toBeVisible();
+  jobs = jobs.map(job => job.nodeId === first.id
+    ? { ...job, phase: "restarting", events: [...timeline, { step: "verifying", at: now }, { step: "restarting", at: now }] }
+    : job);
+  await expect(firstRow.getByRole("status")).toContainText("等待节点重新连接");
+  await expect(firstRow.getByRole("progressbar")).toHaveCount(0);
+  await expect(firstRow.getByRole("listitem").filter({ hasText: "正在校验安装包" })).toBeVisible();
+  jobs = jobs.map(job => ({
+    ...job, phase: "completed", ...(job.events ? { events: [...job.events, { step: "completed", at: now }] } : {}),
+  }));
+  await expect(dialog.getByRole("status").filter({ hasText: "已完成" })).toHaveCount(2);
+});
+
 test("节点未读徽标在展开和收起侧边栏时都可见", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== "desktop", "侧边栏折叠仅在桌面验证");
   const emitUpdate = await mockUiStream(page);
@@ -806,6 +870,26 @@ test("全部已读直接更新列表且已读事件提前合并进度刷新", as
   expect(conversationQueries).toBe(initialConversations + 1);
 });
 
+test("大文件、目录和读取失败提示直接给出节点文件入口", async ({ page }) => {
+  await mockControlCenter(page);
+  await page.route(`**/api/conversations/${conversation.id}/workspace-files`, route => {
+    const requested = route.request().postDataJSON().path;
+    if (requested.endsWith("large.bin")) return route.fulfill({ status: 413, contentType: "text/html", body: "<h1>Payload Too Large</h1>" });
+    if (requested === "目录") return route.fulfill({ status: 422, json: { code: "not_file", error: "目标路径不是普通文件" } });
+    return route.fulfill({ status: 502, json: { code: "read_failed", error: "Agent 读取失败" } });
+  });
+  for (const [relativePath, title] of [["./输出/large.bin", "文件过大"], ["目录", "目标不是文件"], ["output.txt", "文件读取失败"]] as const) {
+    const parameters = new URLSearchParams({ conversationId: conversation.id, path: relativePath });
+    await page.goto(`/workspace-files/opening?${parameters}`);
+    const failure = page.getByRole("alert");
+    await expect(failure.getByRole("heading", { name: title })).toBeVisible();
+    const targetPath = `${node.workspaces[0]!.path}/${relativePath.replace(/^\.\//u, "")}`;
+    await expect(failure.locator("code")).toHaveText(targetPath);
+    await expect(failure.getByRole("link", { name: "前往节点文件" })).toHaveAttribute("href", `/nodes/${node.id}/files#${new URLSearchParams({ path: targetPath })}`);
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+  }
+});
+
 test("对话本地链接由当前 Agent 读取并在新标签页支持相对 TSV 预览", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== "desktop", "文件预览行为在桌面项目验证一次");
   const { workspaceFileRequests } = await mockControlCenter(page);
@@ -918,6 +1002,8 @@ test("对话本地链接由当前 Agent 读取并在新标签页支持相对 TSV
   await expect(missingPreview.getByRole("heading", { name: "文件不存在" })).toBeVisible();
   await expect(missingPreview.getByRole("alert")).toContainText("missing.md");
   await expect(missingPreview.locator(".workspace-file-failure-path code")).toHaveText("/home/ubuntu/documents/missing.md");
+  await expect(missingPreview.getByRole("link", { name: "前往节点文件" })).toHaveAttribute("href",
+    `/nodes/${node.id}/files#${new URLSearchParams({ path: "/home/ubuntu/documents" })}`);
   await expect(preview.locator(".workspace-file-content")).toHaveClass(/workspace-file-content-document/u);
   await expect(preview.locator(".workspace-file-error")).toHaveCount(0);
   await missingPreview.close();
@@ -925,9 +1011,15 @@ test("对话本地链接由当前 Agent 读取并在新标签页支持相对 TSV
   const oversizedPopupPromise = preview.waitForEvent("popup");
   await preview.getByRole("link", { name: "打开过大文件" }).click();
   const oversizedPreview = await oversizedPopupPromise;
-  await expect(oversizedPreview.getByRole("heading", { name: "文件过大" })).toBeVisible();
-  await expect(oversizedPreview.getByRole("alert")).toContainText("huge.bin");
-  await expect(oversizedPreview.getByRole("alert")).toContainText("8 MB");
+  const downloadError = oversizedPreview.getByRole("alert");
+  await expect(downloadError.getByRole("heading", { name: "文件过大" })).toBeVisible();
+  await expect(downloadError).toContainText("8 MiB");
+  await expect(downloadError.locator(".workspace-file-failure-path code")).toHaveText("/home/ubuntu/documents/实际目录/large #?.bin");
+  await expect(oversizedPreview).toHaveURL(/\/workspace-files\/opening\?/u);
+  await oversizedPreview.route(`**/api/node-tools/nodes/${node.id}/info`, route => route.fulfill({ json: { online: true, terminal: true, files: true } }));
+  await downloadError.getByRole("link", { name: "前往节点文件" }).click();
+  await expect(oversizedPreview).toHaveURL(url => url.pathname === `/nodes/${node.id}/files`
+    && new URLSearchParams(url.hash.slice(1)).get("path") === "/home/ubuntu/documents/实际目录/large #?.bin");
   await expect(preview.locator(".workspace-file-content")).toHaveClass(/workspace-file-content-document/u);
   await oversizedPreview.close();
 

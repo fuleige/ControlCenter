@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -66,8 +66,12 @@ describe("Agent workspace file reader", () => {
 
   it("rejects directories, oversized files, and virtual device paths", () => {
     const { workspace } = fixture();
-    expect(readWorkspaceFile({ workspacePath: workspace, requestedPath: "docs", maxBytes: 1024 })).toMatchObject({ ok: false, errorCode: "not_file" });
-    expect(readWorkspaceFile({ workspacePath: workspace, requestedPath: "docs/report.md", maxBytes: 2 })).toMatchObject({ ok: false, errorCode: "too_large" });
+    expect(readWorkspaceFile({ workspacePath: workspace, requestedPath: "docs", maxBytes: 1024 })).toMatchObject({
+      ok: false, errorCode: "not_file", path: realpathSync(path.join(workspace, "docs")),
+    });
+    expect(readWorkspaceFile({ workspacePath: workspace, requestedPath: "docs/report.md", maxBytes: 2 })).toMatchObject({
+      ok: false, errorCode: "too_large", path: realpathSync(path.join(workspace, "docs/report.md")),
+    });
     if (process.platform !== "win32") {
       expect(readWorkspaceFile({ workspacePath: workspace, requestedPath: "/proc/version", maxBytes: 1024 })).toMatchObject({ ok: false, errorCode: "forbidden" });
     }

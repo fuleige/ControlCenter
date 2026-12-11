@@ -167,6 +167,7 @@ export class NodeTerminals {
     });
     this.emit({ action: 'terminal.exit', id, exitCode: -1, reason }, session.generation);
   }
+  get busy(): boolean { return this.sessions.size > 0; }
   reset(): void { for (const id of this.sessions.keys()) this.close(id, '节点连接已断开'); }
   dispose(): void { clearInterval(this.timer); this.reset(); }
 }

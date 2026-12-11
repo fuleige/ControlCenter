@@ -36,7 +36,8 @@ const releaseName = `${baseReleaseName}-${target}`;
 const artifactName = `${releaseName}.tar.gz`;
 const artifactDirectory = path.resolve(process.env.AGENT_PACKAGE_OUTPUT_DIR || path.join(repositoryRoot, "artifacts"));
 const temporaryDirectory = mkdtempSync(path.join(os.tmpdir(), "controller-center-agent-package-"));
-const releaseDirectory = path.join(temporaryDirectory, releaseName);
+const archiveRoot = 'controller-center-agent';
+const releaseDirectory = path.join(temporaryDirectory, archiveRoot);
 const temporaryArtifact = path.join(artifactDirectory, `.${artifactName}.${process.pid}.tmp`);
 const finalArtifact = path.join(artifactDirectory, artifactName);
 
@@ -91,7 +92,7 @@ try {
     main: "./dist/index.js",
     workspaces: ["protocol", "node-files"],
     scripts: {
-      start: "node dist/index.js",
+      start: "node dist/supervisor.js",
       enroll: "node dist/enroll.js",
     },
     engines: agentPackage.engines,
@@ -153,7 +154,7 @@ try {
     queued.send('package-check'); queued.send(new Uint8Array([1]));
     rtc.preload(); const peer = new rtc.PeerConnection('package-load-check', {iceServers:[]});
     peer.close(); rtc.cleanup(); console.log('Packaged WebRTC native module and queued-send handling checked');`], releaseDirectory);
-  run("tar", ["-czf", temporaryArtifact, "-C", temporaryDirectory, releaseName], repositoryRoot);
+  run("tar", ["-czf", temporaryArtifact, "-C", temporaryDirectory, archiveRoot], repositoryRoot);
   renameSync(temporaryArtifact, finalArtifact);
   chmodSync(finalArtifact, 0o644);
 

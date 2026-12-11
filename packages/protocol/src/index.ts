@@ -1,5 +1,7 @@
 export * from './node-tools.js';
+export * from './agent-maintenance.js';
 import type { AgentNodeToolMessage, ControlNodeToolMessage } from './node-tools.js';
+import type { AgentMaintenanceMessage, ControlAgentMaintenanceMessage } from './agent-maintenance.js';
 export const CONTROL_PROTOCOL_VERSION = 5 as const;
 export const WORKSPACE_FILE_READ_CAPABILITY = "workspace_file_read_v1" as const;
 export const FAST_MODE_CAPABILITY = "fast_mode_v1" as const;
@@ -360,6 +362,7 @@ export interface AgentDurableMessage {
 
 export type AgentToControlMessage =
   | AgentNodeToolMessage
+  | AgentMaintenanceMessage
   | AgentHelloMessage
   | AgentHeartbeatMessage
   | AgentCommandAckMessage
@@ -520,6 +523,7 @@ export interface ControlWorkspaceSyncMessage {
 
 export type ControlToAgentMessage =
   | ControlNodeToolMessage
+  | ControlAgentMaintenanceMessage
   | ControlCommandMessage
   | ControlWelcomeMessage
   | ControlDeliveryAckMessage
@@ -541,6 +545,7 @@ export function parseAgentMessage(input: string): AgentToControlMessage {
   }
   if (
     value.type !== "agent.nodeTool" &&
+    value.type !== "agent.maintenance" &&
     value.type !== "agent.hello" &&
     value.type !== "agent.heartbeat" &&
     value.type !== "agent.commandAck" &&
@@ -562,6 +567,7 @@ export function parseControlMessage(input: string): ControlToAgentMessage {
   }
   if (
     value.type !== "control.nodeTool" &&
+    value.type !== "control.agentMaintenance" &&
     value.type !== "control.command" &&
     value.type !== "control.welcome" &&
     value.type !== "control.deliveryAck" &&

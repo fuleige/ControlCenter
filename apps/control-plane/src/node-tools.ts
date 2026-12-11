@@ -6,11 +6,12 @@ import path from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { WebSocket } from 'ws';
 import {
-  NODE_FILES_CAPABILITY, NODE_FILES_DIRECT_CAPABILITY, DEFAULT_NODE_FILES_STUN_URLS, TERMINAL_PTY_CAPABILITY, TERMINAL_WORKSPACE_CAPABILITY, NODE_TOOL_LEASE_MS, TERMINAL_FRAME_BYTES, TERMINAL_WINDOW_BYTES,
+  NODE_FILES_CAPABILITY, NODE_FILES_DELETE_CAPABILITY, NODE_FILES_DIRECT_CAPABILITY, NODE_FILES_MKDIR_CAPABILITY,
+  DEFAULT_NODE_FILES_STUN_URLS, NODE_FILE_DELETE_MAX_ENTRIES, NODE_FILE_DELETE_TIMEOUT_MS, TERMINAL_PTY_CAPABILITY, TERMINAL_WORKSPACE_CAPABILITY, NODE_TOOL_LEASE_MS, TERMINAL_FRAME_BYTES, TERMINAL_WINDOW_BYTES,
   isRecord, type AgentNodeToolMessage, type NodeToolCommand, type NodeFileTaskView,
-  type NodeUploadTarget, type NodeDownloadSource, type NodeDirectory, type NodeFileSignal, type NodeFileTransport,
+  type NodeUploadTarget, type NodeDownloadSource, type NodeFileDeleteRequest, type NodeFileRpcResult, type NodeFileSignal, type NodeFileTransport,
 } from '@controller-center/protocol';
-import { fileSize, hashFile, readableError, validHash, writeChunk } from '@controller-center/node-files';
+import { fileName, filePath, fileSize, hashFile, readableError, validHash, writeChunk } from '@controller-center/node-files';
 import type { AgentConnections } from './connections.js';
 
 interface Options {
@@ -18,6 +19,7 @@ interface Options {
   session: (request: FastifyRequest, touch?: boolean) => { id: string; expiresAt: string } | null;
   quotaBytes?: number; reserveBytes?: number; terminalLimit?: number; fileLimit?: number; leaseMs?: number;
   stunUrls?: string[] | undefined;
+  underMaintenance?: (nodeId: string) => boolean;
 }
 interface Page {
   id: string; nodeId: string; sessionId: string; request: FastifyRequest; expires: number;
@@ -38,7 +40,7 @@ interface Task {
   log: { at: number; phase: string; status: string };
   identityKey: string; // idempotent creation key scoped to the current page
 }
-interface Pending { nodeId: string; generation: string; resolve: (value: NodeDirectory | NodeUploadTarget[] | NodeDownloadSource) => void; reject: (reason: Error) => void; timer: NodeJS.Timeout }
+interface Pending { nodeId: string; generation: string; resolve: (value: NodeFileRpcResult) => void; reject: (reason: Error) => void; timer: NodeJS.Timeout }
 const ended = new Set(['completed', 'failed', 'cancelled']);
 export class NodeToolError extends Error {
   constructor(message: string, readonly statusCode = 400) { super(message); this.name = 'NodeToolError'; }
@@ -57,6 +59,7 @@ export class NodeTools {
   private readonly pages = new Map<string, Page>();
   private readonly tasks = new Map<string, Task>();
   private readonly pending = new Map<string, Pending>();
+  private readonly deleting = new Set<string>();
   private readonly timer: NodeJS.Timeout;
   private readonly leaseMs: number;
   private readonly quota: number;
@@ -173,6 +176,12 @@ export class NodeTools {
   private requireNode(nodeId: string, capability: string): void {
     if (!this.options.connections.has(nodeId) || !this.generations.has(nodeId)) throw failure('节点当前离线', 409);
     if (!this.options.connections.hasCapability(nodeId, capability)) throw failure('需升级 Agent 才能使用此功能', 409);
+    if (this.options.underMaintenance?.(nodeId)) throw failure('节点正在维护，请稍后再试', 409);
+  }
+  hasActiveWork(nodeId: string): boolean {
+    return this.deleting.has(nodeId) || [...this.terminals.values()].some(terminal => terminal.nodeId === nodeId)
+      || [...this.tasks.values()].some(task => task.nodeId === nodeId && !ended.has(task.view.status)
+        && (task.view.status !== 'ready' || task.view.transport === 'direct'));
   }
   private session(request: FastifyRequest): { id: string; expiresAt: string } {
     const session = this.options.session(request, true);
@@ -210,12 +219,12 @@ export class NodeTools {
     if (ended.has(task.view.status) || task.cancelRequested) throw failure('文件任务已结束', 410);
     return task;
   }
-  private rpc(nodeId: string, command: (requestId: string) => NodeToolCommand): Promise<NodeDirectory | NodeUploadTarget[] | NodeDownloadSource> {
+  private rpc(nodeId: string, command: (requestId: string) => NodeToolCommand, timeout = 15_000): Promise<NodeFileRpcResult> {
     this.requireNode(nodeId, NODE_FILES_CAPABILITY);
     if (this.pending.size >= 64) return Promise.reject(failure('节点文件请求过多，请稍后再试', 429));
     const id = randomUUID(); const generation = this.generations.get(nodeId)!;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(failure('节点文件操作超时', 504)); }, 15_000);
+      const timer = setTimeout(() => { this.pending.delete(id); reject(failure('节点文件操作超时', 504)); }, timeout);
       this.pending.set(id, { nodeId, generation, resolve, reject, timer });
       if (!this.send(nodeId, command(id))) { clearTimeout(timer); this.pending.delete(id); reject(failure('节点当前离线', 409)); }
     });
@@ -530,7 +539,9 @@ export class NodeTools {
       if (this.pages.size >= 128) throw failure('文件管理页面过多，请关闭不用的页面', 429);
       const page: Page = { id: randomUUID(), nodeId: request.params.nodeId, sessionId: session.id, request, expires: Date.now() + this.leaseMs,
         socket: null, pingOutstanding: false, plans: new Map(), direct: null, probes: 0 }; this.pages.set(page.id, page);
-      return { pageId: page.id, direct: this.options.connections.hasCapability(page.nodeId, NODE_FILES_DIRECT_CAPABILITY), stunUrls: this.stunUrls };
+      return { pageId: page.id, direct: this.options.connections.hasCapability(page.nodeId, NODE_FILES_DIRECT_CAPABILITY),
+        mkdir: this.options.connections.hasCapability(page.nodeId, NODE_FILES_MKDIR_CAPABILITY),
+        deleteEntries: this.options.connections.hasCapability(page.nodeId, NODE_FILES_DELETE_CAPABILITY), stunUrls: this.stunUrls };
     });
     app.get<{ Params: { nodeId: string; pageId: string } }>('/api/node-tools/nodes/:nodeId/pages/:pageId/connect', {
       websocket: true, preValidation: async (request) => {
@@ -571,9 +582,44 @@ export class NodeTools {
       if (!page.direct || !this.send(page.nodeId, { action: 'files.direct.signal', pageId: page.id, connectionId: page.direct.id, token: page.direct.token, stunUrls: this.stunUrls, signal })) throw failure('节点当前离线', 409);
       return { token: page.direct.token };
     });
-    app.get<{ Querystring: { path?: string; cursor?: string } }>('/api/node-tools/files/list', async (request) => {
+    app.get<{ Querystring: { path?: string; cursor?: string; resolveFile?: string } }>('/api/node-tools/files/list', async (request) => {
       const page = this.page(request);
-      return { directory: await this.rpc(page.nodeId, (requestId) => ({ action: 'files.list', requestId, path: request.query.path || '', cursor: Number(request.query.cursor || 0) })) };
+      return { directory: await this.rpc(page.nodeId, (requestId) => ({ action: 'files.list', requestId, path: request.query.path || '', cursor: Number(request.query.cursor || 0),
+        ...(request.query.resolveFile === '1' ? { resolveFile: true } : {}) })) };
+    });
+    app.post<{ Body: { directory?: string; name?: string } }>('/api/node-tools/files/directories', async (request, reply) => {
+      const page = this.page(request);
+      this.requireNode(page.nodeId, NODE_FILES_MKDIR_CAPABILITY);
+      const { directory, name } = request.body || {};
+      if (typeof directory !== 'string' || typeof name !== 'string') throw failure('目录路径或文件夹名称无效');
+      const result = await this.rpc(page.nodeId, (requestId) => ({ action: 'files.mkdir', requestId, directory, name }));
+      return reply.code(201).send(result);
+    });
+    app.post<{ Body: NodeFileDeleteRequest }>('/api/node-tools/files/delete', async (request) => {
+      const page = this.page(request);
+      this.requireNode(page.nodeId, NODE_FILES_DELETE_CAPABILITY);
+      const body = request.body;
+      if (!body || !validHash(body.directoryIdentity) || !Array.isArray(body.entries)
+        || !body.entries.length || body.entries.length > NODE_FILE_DELETE_MAX_ENTRIES) throw failure('待删除项目无效');
+      let directory: string; let entries: NodeFileDeleteRequest['entries'];
+      try {
+        directory = filePath(body.directory);
+        entries = body.entries.map(entry => {
+          if (!validHash(entry?.identity)) throw new Error('待删除项目无效');
+          return { name: fileName(entry.name), identity: entry.identity };
+        });
+      } catch (error) { throw failure(readableError(error)); }
+      if (this.deleting.has(page.nodeId)) throw failure('节点已有删除操作正在进行', 409);
+      this.deleting.add(page.nodeId);
+      try {
+        const result = await this.rpc(page.nodeId, requestId => ({
+          action: 'files.delete', requestId, directory, directoryIdentity: body.directoryIdentity, entries,
+        }), NODE_FILE_DELETE_TIMEOUT_MS);
+        if (!isRecord(result) || !Array.isArray(result.deleted) || !Array.isArray(result.failed)) throw failure('节点返回的删除结果无效', 502);
+        return result;
+      } finally {
+        this.deleting.delete(page.nodeId);
+      }
     });
     app.post<{ Body: { directory: string; files: Array<{ name: string; size: number }> } }>('/api/node-tools/files/preflight', async (request) => {
       const page = this.page(request); const body = request.body;

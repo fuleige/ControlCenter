@@ -1,6 +1,6 @@
 # Agent 客户端命令与配置
 
-本文档对应 Agent `v0.3.31`，适用于 Linux 和 macOS 上直接运行的 Node Agent。v0.3.23 起日常运行必须写明运行时 `codex` 或 `claude`，没有默认值；Claude 运行时见[第 5 节](#5-claude-code-运行时)。Controller Center 与 Agent 独立发布，只有 Agent 运行代码、安装内容或协议兼容性变化时才需要升级 Agent。客户端包含首次注册和日常运行两个独立命令；除共同支持的 `--codex-proxy-only` 外，应按各自的参数表使用。
+本文档对应 Agent `v0.3.36`，适用于 Linux 和 macOS 上直接运行的 Node Agent。v0.3.23 起日常运行必须写明运行时 `codex` 或 `claude`，没有默认值；Claude 运行时见[第 5 节](#5-claude-code-运行时)。Controller Center 与 Agent 独立发布，只有 Agent 运行代码、安装内容或协议兼容性变化时才需要升级 Agent。客户端包含首次注册和日常运行两个独立命令；除共同支持的 `--codex-proxy-only` 外，应按各自的参数表使用。
 
 `AGENT_DATA_DIR` 不是必填项，省略时使用当前用户的 `~/.controller-center-agent`。它保存节点 ID、注册凭证、可靠队列和附件缓存，必须在注册与后续启动之间保持不变。它不决定 Codex 工作空间：Agent 的启动目录才是默认工作空间。正式使用不建议把状态默认放到当前目录，否则从不同项目启动时可能产生不同节点身份；隔离测试时可以显式指定当前目录下的绝对路径，例如先执行 `export AGENT_DATA_DIR="$PWD/test-data"`。
 
@@ -11,14 +11,13 @@
 也可点击“复制下载链接”，在另一台设备直接用 wget 或 curl 下载，无需复制管理员 Cookie 或 Token。链接只允许下载所选安装包，有效期一小时；Control Plane 重启、安装包更新或移除后也会失效，需重新生成。页面提供“复制 wget 命令”；浏览器拒绝剪贴板操作时，可以从只读输入框手动复制链接。macOS 可使用系统 curl，例如：
 
 ```bash
-curl -fL '粘贴页面复制的下载链接' -o controller-center-agent-v0.3.27-darwin-arm64.tar.gz
+curl -fL '粘贴页面复制的下载链接' -o controller-center-agent-darwin-arm64.tar.gz
 ```
 
 ```bash
-cc_agent_archive=controller-center-agent-v0.3.27-linux-x64-glibc.tar.gz
-cc_agent_directory=${cc_agent_archive%.tar.gz}
+cc_agent_archive=controller-center-agent-linux-x64-glibc.tar.gz
 tar -xzf "$cc_agent_archive"
-sudo mv "$cc_agent_directory" /opt/controller-center-agent
+sudo mv controller-center-agent /opt/controller-center-agent
 /opt/controller-center-agent/agent.sh login
 /opt/controller-center-agent/agent.sh start codex   # 或 start claude
 ```
@@ -26,6 +25,16 @@ sudo mv "$cc_agent_directory" /opt/controller-center-agent
 源码仓库执行 `npm run build` 时会自动生成 `artifacts/controller-center-agent-v<版本>-<系统架构>.tar.gz`；只构建客户端包可执行 `npm run package:agent`。常规构建只生成当前构建机目标的包，并在打包后实际启动 PTY 与调整尺寸。正式 macOS 发布需在 macOS 验证；Linux 包也需要匹配 libc。`BUILD-INFO.json` 记录构建目标、Node.js 与 glibc 版本。下载页同时展示 SHA-256，可在节点上用 `sha256sum`（Linux）或 `shasum -a 256`（macOS）核对。
 
 每次新包成功生成后自动清理同一输出目录的其他版本安装包与源码归档，保留当前 Agent 版本和上一个版本（便于回退）的各系统/架构包；构建失败不删除原包。已有包可执行 `npm run clean:agent-packages` 清理，未生成当前版本安装包时会拒绝清理。`AGENT_PACKAGE_OUTPUT_DIR` 可指定独立输出目录，清理不会跨目录。
+
+### 网页维护
+
+「节点维护」显示任务阶段和维护日志。从 v0.3.35 起，当前执行更新的 Agent 还会报告实际下载字节、网络路由、校验、解压和准备重启阶段。
+
+v0.3.33 的浏览器下载文件名和解压后的 `controller-center-agent/` 顶层目录固定，页面和包内仍显示实际版本。已有节点首次使用时，把新安装包解压到独立目录，停止旧进程，从原工作目录用相同的 `AGENT_DATA_DIR` 运行新版 `agent.sh start codex` 或 `agent.sh start claude`。也可通过独立包的 `npm start -- codex` 或 `npm start -- claude` 启动。已登记的节点沿用原凭证。
+
+页面的「节点维护」支持更新 Agent、批量更新、重启 Agent、检查 CLI 版本和更新 CLI。维护按运行时分别执行，批量任务最多并行三个节点。节点正在运行会话、终端或文件传输时会提示用户稍后重试。Agent 从已连接的 HTTPS 控制中心下载对应目标的包，校验大小、SHA-256、版本和平台，试启动成功后记录该版本。试启动失败时恢复上一个可用版本。后续版本文件保存在 `AGENT_DATA_DIR/agent-updates/` 下，原启动入口可继续使用。
+
+「更新 CLI」按可识别的本地安装方式调用 npm、Homebrew 或 Claude Code 原生更新命令，并重新读取版本、重启该运行时对应的 Agent。其他安装方式按原来的安装方式更新。以服务运行时，安装 Agent 和 CLI 的用户应对其对应目录具有写权限。[Codex CLI 更新](https://developers.openai.com/cookbook/examples/codex/using_goals_in_codex) · [Claude Code 更新](https://code.claude.com/docs/en/setup#update-manually)
 
 v0.3.31 将节点本地附件缓存的默认保留期延长至 30 天，可通过 `AGENT_ATTACHMENT_CACHE_RETENTION_DAYS` 按天配置。Agent 启动时和运行期间每 24 小时检查一次，按文件最后修改时间清理。对话中的服务器附件继续按 7 天保留。
 
@@ -215,13 +224,13 @@ Agent 的默认工作空间由进程启动目录决定。通过 npm workspace �
 
 代理模式矩阵：
 
-| 场景 | 注册请求 | WSS 控制通道 | 附件下载 | Codex / Claude Code 子进程 |
+| 场景 | 注册请求 | WSS 控制通道 | 附件与 Agent 更新包下载 | Codex / Claude Code 子进程 |
 | --- | --- | --- | --- | --- |
 | 未配置代理变量 | 直连 | 直连 | 直连 | 直连 |
 | 配置代理，未传 `--codex-proxy-only` | 按代理/`NO_PROXY` | 按代理/`NO_PROXY` | 按代理/`NO_PROXY` | 继承代理变量 |
 | 配置代理，并传 `--codex-proxy-only` | 直连 | 直连 | 直连 | 继承代理变量 |
 
-Agent 不会记录、上报或写入数据库中的代理 URL 和认证信息。systemd 服务通常不会继承交互式 shell 的环境变量，需要在 `EnvironmentFile` 中显式配置代理。
+Agent 按进程继承的代理环境变量判断路由。在 macOS 上，应把所需的代理地址配置到启动 Agent 的进程环境中。节点维护会显示新版 Agent 下载更新包时选用的路由，代理 URL 和认证信息不会出现在维护日志中。systemd 服务通常不会继承交互式 shell 的环境变量，需要在 `EnvironmentFile` 中显式配置代理。
 
 ## 4. systemd 示例
 
@@ -231,11 +240,11 @@ Agent 不会记录、上报或写入数据库中的代理 URL 和认证信息。
 [Service]
 WorkingDirectory=/path/to/default-workspace
 EnvironmentFile=/etc/controller-center/agent.env
-ExecStart=/usr/bin/node /opt/controller-center-agent/dist/index.js claude --yolo --codex-proxy-only
+ExecStart=/opt/controller-center-agent/agent.sh start claude --yolo --codex-proxy-only
 ```
 
-- 需要审批（Codex 另有沙箱）：删除 `--yolo`。
-- 需要控制中心流量也走系统代理：删除 `--codex-proxy-only`。
+- 需要审批（Codex 另有沙箱）时，把 `--yolo` 换成 `--safe`。
+- 控制中心流量也走系统代理时，把 `--codex-proxy-only` 换成 `--all-proxy`。
 - 修改参数后执行 `systemctl daemon-reload` 并重启 Agent 服务。
 - 模板设置了 `RestartPreventExitStatus=78`：凭据被拒绝时 Agent 以 78 退出，systemd 不会反复拉起；重新注册后手动启动服务。
 
