@@ -4,11 +4,13 @@ import { accessSync, chmodSync, constants, existsSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import os from 'node:os';
 import type { IPty } from 'node-pty';
-import { NODE_TOOL_LEASE_MS, TERMINAL_FRAME_BYTES, TERMINAL_WINDOW_BYTES, type NodeToolCommand, type NodeToolEvent } from '@controller-center/protocol';
+import { NODE_TOOL_LEASE_MS, TERMINAL_FRAME_BYTES, TERMINAL_WINDOW_BYTES, type NodeToolCommand, type NodeToolEvent, type TerminalSessionCommand, type TerminalSessionInfo } from '@controller-center/protocol';
+import { TerminalSessionDisplay } from './terminal-session-display.js';
 
 type TerminalCommand = Extract<NodeToolCommand, { action: `terminal.${string}` }>;
 interface Session {
   pty: IPty; expires: number; pending: number; blockedAt: number | null; generation: string;
+  managed?: { info: TerminalSessionInfo; display: TerminalSessionDisplay };
 }
 export class NodeTerminals {
   private native: typeof import('node-pty') | null = null;
@@ -54,6 +56,11 @@ export class NodeTerminals {
   }
   get available(): boolean { return this.native !== null; }
   handle(command: TerminalCommand, generation: string): void {
+    if (command.action.startsWith('terminal.session.')) {
+      this.handleSession(command as TerminalSessionCommand, generation);
+      return;
+    }
+    if (!('id' in command)) return;
     const { id } = command;
     if (!/^[a-f0-9-]{36}$/i.test(id)) return;
     try {
@@ -94,6 +101,7 @@ export class NodeTerminals {
         return;
       }
       const session = this.sessions.get(id);
+      if (session?.managed) return;
       if (!session || session.generation !== generation) {
         if (command.action === 'terminal.close') this.rememberClosed(id);
         return;
@@ -116,6 +124,66 @@ export class NodeTerminals {
       this.close(id, '终端操作失败');
     }
   }
+  private handleSession(command: TerminalSessionCommand, generation: string): void {
+    if (command.action === 'terminal.session.list') {
+      const sessions: TerminalSessionInfo[] = [];
+      for (const session of this.sessions.values()) if (session.managed) {
+        session.generation = generation;
+        sessions.push(session.managed.info);
+      }
+      this.emit({ action: 'terminal.session.list', sessions }, generation);
+      return;
+    }
+    const { id } = command;
+    if (!/^[a-f0-9-]{36}$/i.test(id)) return;
+    let starting: Session | null = null;
+    try {
+      const session = this.sessions.get(id);
+      if (command.action === 'terminal.session.open') {
+        if (session?.managed && session.generation === generation) {
+          this.emit({ action: 'terminal.session.opened', session: session.managed.info }, generation);
+          return;
+        }
+        if (session || this.closed.has(id)) throw new Error('终端已结束');
+        if (!this.native) throw new Error('PTY 不可用，请安装匹配系统的 Agent 安装包');
+        if (this.sessions.size >= this.limit) throw new Error(`节点最多同时打开 ${this.limit} 个终端`);
+        this.dimensions(command.cols, command.rows);
+        const cwd = this.cwd(command.workspaceId ?? undefined);
+        const info = { id, cwd, user: os.userInfo().username, createdAt: Date.now(), workspaceId: command.workspaceId, conversationId: command.conversationId };
+        const pty = this.native.spawn(this.shell(), ['-i'], { cwd, env: { ...process.env, TERM: 'xterm-256color' },
+          name: 'xterm-256color', cols: command.cols, rows: command.rows });
+        const opened: Session = { pty, expires: Infinity, pending: 0, blockedAt: null, generation };
+        starting = opened;
+        this.sessions.set(id, opened);
+        const display = new TerminalSessionDisplay(id, pty, command.cols, command.rows, (event) => this.emit(event, opened.generation));
+        opened.managed = { info, display };
+        pty.onData((data) => display.output(data));
+        pty.onExit(() => display.afterOutput(() => {
+          if (this.sessions.get(id) !== opened) return;
+          this.sessions.delete(id); this.rememberClosed(id); display.dispose();
+          this.emit({ action: 'terminal.session.exit', id, reason: 'Shell 已退出' }, opened.generation);
+        }));
+        this.emit({ action: 'terminal.session.opened', session: info }, generation);
+        return;
+      }
+      if (!session?.managed || session.generation !== generation) throw new Error('终端已结束');
+      const { display } = session.managed;
+      if (command.action === 'terminal.session.close') this.close(id, '终端已结束');
+      else if (command.action === 'terminal.session.attach') display.attach(command.attachmentId);
+      else if (command.action === 'terminal.session.detach') display.detach(command.attachmentId);
+      else if (command.action === 'terminal.session.ack') display.acknowledge(command.attachmentId, command.bytes);
+      else if (display.owns(command.attachmentId)) {
+        if (command.action === 'terminal.session.resize') {
+          this.dimensions(command.cols, command.rows);
+          display.resize(command.cols, command.rows);
+        } else if (typeof command.data === 'string' && Buffer.byteLength(command.data) <= TERMINAL_FRAME_BYTES) session.pty.write(command.data);
+      }
+    } catch (error) {
+      if (starting && this.sessions.get(id) === starting) this.close(id, '终端启动失败');
+      this.emit({ action: 'terminal.session.error', id, ...('attachmentId' in command ? { attachmentId: command.attachmentId } : {}),
+        error: error instanceof Error ? error.message : '终端操作失败' }, generation);
+    }
+  }
   private dimensions(cols: number, rows: number): void {
     if (![cols, rows].every((n) => Number.isInteger(n) && n >= 2 && n <= 500)) throw new Error('终端尺寸无效');
   }
@@ -135,6 +203,7 @@ export class NodeTerminals {
     const session = this.sessions.get(id);
     if (!session) return;
     this.sessions.delete(id);
+    session.managed?.display.dispose();
     // Job-control foreground groups belong to this PTY's session. Detached tmux/nohup
     // sessions are not selected. Never kill processes by executable name.
     const pid = session.pty.pid;
@@ -165,9 +234,14 @@ export class NodeTerminals {
       }, 1_500);
       this.killTimers.add(timer); timer.unref();
     });
-    this.emit({ action: 'terminal.exit', id, exitCode: -1, reason }, session.generation);
+    this.emit(session.managed ? { action: 'terminal.session.exit', id, reason } : { action: 'terminal.exit', id, exitCode: -1, reason }, session.generation);
   }
   get busy(): boolean { return this.sessions.size > 0; }
-  reset(): void { for (const id of this.sessions.keys()) this.close(id, '节点连接已断开'); }
-  dispose(): void { clearInterval(this.timer); this.reset(); }
+  reset(): void {
+    for (const [id, session] of this.sessions) {
+      if (!session.managed) this.close(id, '节点连接已断开');
+      else { session.managed.display.detach(); session.generation = ''; }
+    }
+  }
+  dispose(): void { clearInterval(this.timer); for (const id of this.sessions.keys()) this.close(id, 'Agent 正在关闭'); }
 }

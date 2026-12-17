@@ -1,6 +1,12 @@
 # Agent 客户端命令与配置
 
-本文档对应 Agent `v0.3.36`，适用于 Linux 和 macOS 上直接运行的 Node Agent。v0.3.23 起日常运行必须写明运行时 `codex` 或 `claude`，没有默认值；Claude 运行时见[第 5 节](#5-claude-code-运行时)。Controller Center 与 Agent 独立发布，只有 Agent 运行代码、安装内容或协议兼容性变化时才需要升级 Agent。客户端包含首次注册和日常运行两个独立命令；除共同支持的 `--codex-proxy-only` 外，应按各自的参数表使用。
+本文档对应 Agent `v0.3.39`，适用于 Linux 和 macOS 上直接运行的 Node Agent。v0.3.23 起日常运行必须写明运行时 `codex` 或 `claude`，没有默认值；Claude 运行时见[第 5 节](#5-claude-code-运行时)。Controller Center 与 Agent 独立发布，只有 Agent 运行代码、安装内容或协议兼容性变化时才需要升级 Agent。客户端包含首次注册和日常运行两个独立命令；除共同支持的 `--codex-proxy-only` 外，应按各自的参数表使用。
+
+Web「临时提问」需要 Agent `v0.3.37` 和 Codex CLI `0.152.0` 或更高版本。小窗运行使用同一个 Codex App Server，计入 `MAX_CONCURRENT_RUNS`，工作区权限固定为只读。
+
+Agent `v0.3.38` 额外上报临时提问的上下文继承、工具活动、上下文压缩及重试状态，输入框上方会随实际事件更新。
+
+Agent `v0.3.39` 支持终端恢复（能力标记 `terminal_sessions_v1`，协议仍为 v5）。关闭标签页或收起浮窗后，Agent 会保留 Shell 和最近的输出，可从其他设备重新接入。点击「结束终端」或在 Shell 中执行 `exit` 会释放该终端。旧版 Agent 继续提供独立标签页终端。
 
 `AGENT_DATA_DIR` 不是必填项，省略时使用当前用户的 `~/.controller-center-agent`。它保存节点 ID、注册凭证、可靠队列和附件缓存，必须在注册与后续启动之间保持不变。它不决定 Codex 工作空间：Agent 的启动目录才是默认工作空间。正式使用不建议把状态默认放到当前目录，否则从不同项目启动时可能产生不同节点身份；隔离测试时可以显式指定当前目录下的绝对路径，例如先执行 `export AGENT_DATA_DIR="$PWD/test-data"`。
 

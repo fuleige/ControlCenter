@@ -28,9 +28,10 @@ import { findAgentPackage, listAgentPackages } from "./agent-package.js";
 import { AGENT_PACKAGE_SHARED_PATH, AgentPackageDownloadLinks, agentPackageLogUrl, registerAgentPackageDownloadLinks } from './agent-package-download.js';
 import { AgentMaintenance } from './agent-maintenance.js';
 import { NodeTools, NodeToolError } from "./node-tools.js";
+import { SideChats, SideChatError } from "./side-chats.js";
 import { AgentConnections } from "./connections.js";
 import { NodeQuotas, QuotaRequestError } from "./node-quota.js";
-import { ControlDatabase, type AttachmentRecord, type CommandRecord, type ConversationListCursor, type ConversationRecord, type EnrollmentTokenRecord, type GlobalSettingsRecord, type MessageListCursor, type WorkspaceRecord } from "./database.js";
+import { ControlDatabase, type AttachmentRecord, type CommandRecord, type ConversationListCursor, type ConversationRecord, type EnrollmentTokenRecord, type GlobalSettingsRecord, type MessageListCursor, type MessagePage, type WorkspaceRecord } from "./database.js";
 import { UiEventBus } from "./event-bus.js";
 import {
   ADMIN_SESSION_IDLE_MS,
@@ -307,13 +308,38 @@ const nodeTools: NodeTools = new NodeTools(app, {
   fileLimit: Number(process.env.NODE_FILE_CONCURRENCY) || 2,
   stunUrls: process.env.NODE_FILES_STUN_URLS?.split(',').map((value) => value.trim()).filter(Boolean),
   underMaintenance: nodeId => agentMaintenance.blocksWork(nodeId),
+  terminalConversation: id => database.getConversation(id),
 });
-connections.onDisconnect = (nodeId) => nodeTools.nodeDisconnected(nodeId);
+const sideChats = new SideChats(app, {
+  connections,
+  authenticated: (request) => Boolean(authenticatedSession(request)),
+  context: (conversationId) => {
+    const conversation = database.getConversation(conversationId);
+    if (!conversation) throw new SideChatError("主会话不存在或已被删除", 404);
+    const node = database.listNodes().find((item) => item.id === conversation.nodeId);
+    if (node?.runtime !== "codex") throw new SideChatError("临时提问仅支持 Codex 会话");
+    const workspace = database.getWorkspace(conversation.nodeId, conversation.workspaceId);
+    if (!workspace || workspace.archivedAt) throw new SideChatError("主会话的工作空间不可用");
+    const lastTurnId = conversation.remoteThreadId ? database.latestCompletedTurnId(conversationId) : null;
+    return {
+      nodeId: conversation.nodeId, workspaceId: workspace.id,
+      source: conversation.remoteThreadId && lastTurnId ? { threadId: conversation.remoteThreadId, lastTurnId } : null,
+      model: conversation.model, effort: conversation.effort as ReasoningEffort | null,
+    };
+  },
+  underMaintenance: (nodeId) => agentMaintenance.blocksWork(nodeId),
+  hasCapacity: (nodeId, reserved) => database.canDispatchQueuedRun(nodeId, null, reserved),
+  dispatch: (nodeId) => dispatchPending(nodeId),
+});
+connections.onDisconnect = (nodeId) => {
+  nodeTools.nodeDisconnected(nodeId);
+  sideChats.nodeDisconnected(nodeId);
+};
 const packageLinks = new AgentPackageDownloadLinks();
 const agentMaintenance: AgentMaintenance = new AgentMaintenance({
   connections, directory: config.agentArtifactDirectory, version: agentPackageVersion, links: packageLinks,
   nodes: () => database.listNodes(),
-  busy: nodeId => nodeTools.hasActiveWork(nodeId) || database.listPendingCommands(nodeId, true).length > 0,
+  busy: nodeId => nodeTools.hasActiveWork(nodeId) || sideChats.hasActiveWork(nodeId) || database.listPendingCommands(nodeId, true).length > 0,
   settled: job => {
     if (job.cliVersion) {
       database.sqlite.prepare('UPDATE nodes SET codex_version = ?, updated_at = ? WHERE id = ?').run(job.cliVersion, now(), job.nodeId);
@@ -367,7 +393,7 @@ function dispatch(command: CommandRecord): boolean {
       database.updateCommand(command.id, "failed", "Run is no longer dispatchable", now());
       return false;
     }
-    if (run.status === "queued" && !database.canDispatchQueuedRun(command.nodeId, command.command.conversationId)) {
+    if (run.status === "queued" && !database.canDispatchQueuedRun(command.nodeId, command.command.conversationId, sideChats.activeCount(command.nodeId))) {
       return false;
     }
     if (run.status === "queued" && command.command.fastMode && connections.has(command.nodeId)) {
@@ -402,6 +428,7 @@ function dispatch(command: CommandRecord): boolean {
 
 function dispatchPending(nodeId: string, includeAccepted = false): void {
   for (const command of database.listPendingCommands(nodeId, includeAccepted)) dispatch(command);
+  sideChats.dispatchPending(nodeId);
 }
 
 function syncNodeWorkspaces(nodeId: string): boolean {
@@ -751,7 +778,10 @@ app.post<{ Body: { token?: string } }>("/api/auth/login", async (request, reply)
 
 app.post("/api/auth/logout", async (request, reply) => {
   const session = authenticatedSession(request);
-  if (session) { database.revokeAdminSession(session.id, now()); await nodeTools.revokeSession(session.id); }
+  if (session) {
+    database.revokeAdminSession(session.id, now());
+    await nodeTools.revokeSession(session.id);
+  }
   reply.header("Set-Cookie", sessionCookie("", 0));
   return reply.code(204).send();
 });
@@ -948,6 +978,8 @@ app.get("/agent/connect", { websocket: true }, (socket: WebSocket, request) => {
       if (!connections.isCurrent(nodeId, socket)) return;
       if (message.type === "agent.nodeTool") {
         nodeTools.handleAgent(nodeId, message);
+      } else if (message.type === "agent.sideChat") {
+        sideChats.handleAgent(nodeId, message);
       } else if (message.type === "agent.maintenance") {
         agentMaintenance.receive(nodeId, message);
       } else if (message.type === "agent.heartbeat") {
@@ -1276,6 +1308,21 @@ app.patch<{ Params: { id: string }; Body: { title?: string; pinned?: boolean } }
   return { conversation };
 });
 
+function conversationDetail(conversation: ConversationRecord, messagePage: MessagePage) {
+  const attachmentIds = [...new Set(messagePage.data.flatMap((message) => message.attachmentIds))];
+  return {
+    conversation,
+    runs: database.listRecentRuns(conversation.id),
+    messages: messagePage.data,
+    messagePage: {
+      hasMore: messagePage.nextCursor !== null,
+      before: encodeMessageCursor(messagePage.nextCursor),
+    },
+    attachments: database.listAttachments(attachmentIds).map(({ downloadToken: _downloadToken, storageKey: _storageKey, ...attachment }) => attachment),
+    approvals: database.listApprovals("pending", conversation.id),
+  };
+}
+
 app.get<{
   Params: { id: string };
   Querystring: { messageLimit?: string; beforeMessage?: string };
@@ -1290,19 +1337,22 @@ app.get<{
   if (request.query.beforeMessage && !beforeMessage) {
     return reply.code(400).send({ error: "消息分页位置无效，请重新打开会话" });
   }
-  const messagePage = database.listMessagePage(conversation.id, messageLimit, beforeMessage ?? undefined);
-  const attachmentIds = [...new Set(messagePage.data.flatMap((message) => message.attachmentIds))];
-  return {
-    conversation,
-    runs: database.listRecentRuns(conversation.id),
-    messages: messagePage.data,
-    messagePage: {
-      hasMore: messagePage.nextCursor !== null,
-      before: encodeMessageCursor(messagePage.nextCursor),
-    },
-    attachments: database.listAttachments(attachmentIds).map(({ downloadToken: _downloadToken, storageKey: _storageKey, ...attachment }) => attachment),
-    approvals: database.listApprovals("pending", conversation.id),
-  };
+  return conversationDetail(conversation, database.listMessagePage(conversation.id, messageLimit, beforeMessage ?? undefined));
+});
+
+app.get<{
+  Params: { id: string };
+  Querystring: { direction?: string; anchorMessage?: string };
+}>("/api/conversations/:id/user-dialogue", async (request, reply) => {
+  const { direction, anchorMessage } = request.query;
+  if (direction !== "top" && ((direction !== "previous" && direction !== "next") || typeof anchorMessage !== "string" || !anchorMessage)) {
+    return reply.code(400).send({ error: "用户对话定位参数无效" });
+  }
+  const conversation = database.getConversation(request.params.id);
+  if (!conversation) return reply.code(404).send({ error: "会话不存在或已被删除" });
+  const result = database.listUserDialoguePage(conversation.id, direction, anchorMessage);
+  if (!result) return { target: null };
+  return { target: { messageId: result.messageId, detail: conversationDetail(conversation, result.page) } };
 });
 
 app.get<{ Params: { id: string } }>("/api/conversations/:id/workspace-file-history", async (request, reply) => {
@@ -1521,6 +1571,7 @@ app.delete<{ Params: { id: string } }>("/api/conversations/:id", async (request,
     dispatch(command);
   }
   database.deleteConversation(conversation.id);
+  sideChats.closeConversation(conversation.id);
   publish("conversation.deleted", conversation.id, conversation.id);
   return reply.code(204).send();
 });
@@ -2299,15 +2350,22 @@ app.get<{ Querystring: { after?: string } }>("/api/stream", async (request, repl
   const unsubscribe = events.subscribe((event) => {
     reply.raw.write(`id: ${event.revision}\nevent: update\ndata: ${JSON.stringify(event)}\n\n`);
   });
+  const unsubscribeSideChats = authenticatedSession(request) && sideChats.subscribe((conversationId) => {
+    if (authenticatedSession(request) && !reply.raw.writableNeedDrain) {
+      reply.raw.write(`event: side-chat\ndata: ${JSON.stringify({ conversationId })}\n\n`);
+    }
+  });
   const keepAlive = setInterval(() => reply.raw.write(": keep-alive\n\n"), 15_000);
   request.raw.on("close", () => {
     clearInterval(keepAlive);
     unsubscribe();
+    unsubscribeSideChats?.();
     uiStreams.delete(reply.raw);
   });
 });
 
 const staleTimer = setInterval(() => {
+  sideChats.expire();
   const currentTime = now();
   const cutoff = new Date(Date.now() - config.offlineAfterMs).toISOString();
   for (const nodeId of database.markStaleNodesOffline(cutoff, currentTime)) {

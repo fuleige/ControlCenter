@@ -2,6 +2,7 @@
 export const TERMINAL_PTY_CAPABILITY = 'terminal_pty_v1';
 /** The Agent starts a terminal in the workspace named by `terminal.open`. */
 export const TERMINAL_WORKSPACE_CAPABILITY = 'terminal_workspace_v1';
+export const TERMINAL_SESSION_CAPABILITY = 'terminal_sessions_v1';
 export const NODE_FILES_CAPABILITY = 'node_files_v1';
 export const NODE_FILES_DIRECT_CAPABILITY = 'node_files_direct_v1';
 export const NODE_FILES_MKDIR_CAPABILITY = 'node_files_mkdir_v1';
@@ -20,6 +21,38 @@ export const NODE_FILE_DELETE_TIMEOUT_MS = 120_000;
 export const NODE_TOOL_LEASE_MS = 60_000;
 export const TERMINAL_WINDOW_BYTES = 256 * 1024;
 export const TERMINAL_FRAME_BYTES = 32 * 1024;
+
+export interface TerminalSessionInfo {
+  id: string;
+  conversationId: string | null;
+  workspaceId: string | null;
+  createdAt: number;
+  user: string;
+  cwd: string;
+}
+export interface TerminalSessionView extends TerminalSessionInfo {
+  conversationTitle: string | null;
+  status: 'attached' | 'detached' | 'offline';
+}
+
+export type TerminalSessionCommand =
+  | { action: 'terminal.session.list' }
+  | { action: 'terminal.session.open'; id: string; cols: number; rows: number; workspaceId: string | null; conversationId: string | null }
+  | { action: 'terminal.session.close'; id: string }
+  | { action: 'terminal.session.attach'; id: string; attachmentId: string }
+  | { action: 'terminal.session.detach'; id: string; attachmentId: string }
+  | { action: 'terminal.session.input'; id: string; attachmentId: string; data: string }
+  | { action: 'terminal.session.resize'; id: string; attachmentId: string; cols: number; rows: number }
+  | { action: 'terminal.session.ack'; id: string; attachmentId: string; bytes: number };
+
+export type TerminalSessionEvent =
+  | { action: 'terminal.session.list'; sessions: TerminalSessionInfo[] }
+  | { action: 'terminal.session.opened'; session: TerminalSessionInfo }
+  | { action: 'terminal.session.exit'; id: string; reason: string }
+  | { action: 'terminal.session.error'; id: string; attachmentId?: string; error: string }
+  | { action: 'terminal.session.screen'; id: string; attachmentId: string; cols: number; rows: number }
+  | { action: 'terminal.session.output'; id: string; attachmentId: string; data: string; bytes: number }
+  | { action: 'terminal.session.attached'; id: string; attachmentId: string };
 
 export interface NodeFileIdentity {
   dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number;
@@ -54,6 +87,7 @@ export type NodeFileRpcResult = NodeDirectory | NodeUploadTarget[] | NodeDownloa
 
 export type NodeToolCommand =
   | { action: 'reset' }
+  | TerminalSessionCommand
   | { action: 'terminal.open'; id: string; cols: number; rows: number; workspaceId?: string }
   | { action: 'terminal.input'; id: string; data: string }
   | { action: 'terminal.resize'; id: string; cols: number; rows: number }
@@ -79,6 +113,7 @@ export interface ControlNodeToolMessage {
   type: 'control.nodeTool'; generation: string; command: NodeToolCommand;
 }
 export type NodeToolEvent =
+  | TerminalSessionEvent
   | { action: 'files.direct.signal'; pageId: string; connectionId: string; signal: NodeFileSignal }
   | { action: 'files.direct.ready'; pageId: string; connectionId: string }
   | { action: 'terminal.opened'; id: string; user: string; cwd: string }

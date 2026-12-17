@@ -19,6 +19,7 @@ const iconPaths = {
   arrow: ['M4 12h16m-6-6 6 6-6 6'],
   close: ['m6 6 12 12M6 18 18 6'],
   expand: ['M8 3H3v5M16 3h5v5M21 16v5h-5M3 16v5h5'],
+  open: ['M14 4h6v6m0-6-9 9', 'M10 5H5v14h14v-5'],
   collapse: ['M3 8h5V3M21 8h-5V3M16 21v-5h5M8 21v-5H3'],
   info: ['M12 11v6', 'M12 7h.01'],
   check: ['m5 12 4 4L19 6'],

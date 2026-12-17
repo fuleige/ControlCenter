@@ -259,6 +259,8 @@ export interface ConversationDetail {
   approvals: Approval[];
 }
 
+export type UserDialogueDirection = "previous" | "next" | "top";
+
 /** New-conversation defaults; the unprefixed pair predates Claude and applies to Codex. */
 export interface GlobalSettings {
   defaultModel: string | null;

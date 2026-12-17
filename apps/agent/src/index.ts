@@ -8,6 +8,7 @@ import {
   CONTROL_PROTOCOL_VERSION,
   TERMINAL_PTY_CAPABILITY,
   TERMINAL_WORKSPACE_CAPABILITY,
+  TERMINAL_SESSION_CAPABILITY,
   NODE_FILES_CAPABILITY,
   NODE_FILES_DIRECT_CAPABILITY,
   NODE_FILES_MKDIR_CAPABILITY,
@@ -15,6 +16,7 @@ import {
   WORKSPACE_FILE_READ_CAPABILITY,
   FAST_MODE_CAPABILITY,
   ATTACHMENT_CONTEXT_CAPABILITY,
+  CODEX_SIDE_CHAT_CAPABILITY,
   QUOTA_READ_CAPABILITY,
   QUOTA_RESET_CAPABILITY,
   isRecord,
@@ -58,6 +60,7 @@ import { OutputSpeedTracker } from "./output-speed.js";
 import { quotaErrorMessage, readRuntimeQuota, resetRuntimeQuota } from "./runtime-quota.js";
 import { cleanupAttachmentCache, prepareAttachmentInputs } from "./attachment-inputs.js";
 import { LocalAgentMaintenance } from "./agent-maintenance.js";
+import { SideChats, supportsSideChats } from "./side-chats.js";
 
 requireAgentPackageRuntime();
 
@@ -174,16 +177,26 @@ let detectedCodexVersion: string | null = null;
 let tokenUsageBackfillRunning = false;
 const appServerSecurity = threadStartSecurity(config.yolo);
 let availableModels: ModelDescriptor[] = [];
+const sideChats = new SideChats({
+  runtime: appServer,
+  workspacePath: (id) => workspaceFor(id).path,
+  canStart: () => runningAndStartingCount() < config.maxConcurrentRuns,
+  send,
+});
 const maintenance = new LocalAgentMaintenance({
   runtime: config.runtime,
   binary: config.runtime === 'claude' ? config.claudeBinary : config.codexBinary,
   controlUrl: config.controlUrl,
   network: outboundNetwork,
-  busy: () => shuttingDown || inFlightCommands > 0 || startingRunIds.size > 0 || activeRunsByTurn.size > 0
+  busy: () => shuttingDown || inFlightCommands > 0 || runningAndStartingCount() > 0
     || activeCompactionsByThread.size > 0 || nodeTerminals.busy || Boolean(nodeFiles?.busy),
   send,
   restart: () => shutdownAndExit(75),
 });
+
+function runningAndStartingCount(): number {
+  return activeRunsByTurn.size + startingRunIds.size + sideChats.activeCount;
+}
 
 function timestamp(): string {
   return new Date().toISOString();
@@ -393,6 +406,7 @@ function flushRunMessages(runId: string): void {
 }
 
 function handleNotification(notification: AppServerNotification): void {
+  if (sideChats.notify(notification)) return;
   const context = contextFor(notification.params);
   const params = isRecord(notification.params) ? notification.params : null;
   const item = params && isRecord(params.item) ? params.item : null;
@@ -650,6 +664,7 @@ appServer.on("serverRequest", (request: AppServerRequest) => handleServerRequest
 appServer.on("stderr", (message: string) => process.stderr.write(`[${config.runtime}] ${message}`));
 appServer.on("clientError", (error: Error) => console.error("[agent] app-server error", error.message));
 appServer.on("exit", (error: Error) => {
+  sideChats.runtimeExited();
   loadedThreads.clear();
   tokenUsageSignatureByThread.clear();
   tokenUsageByThread.clear();
@@ -845,7 +860,7 @@ async function startTurnForConversation(input: {
   const workspace = input.workspace ?? workspaceFor(input.workspaceId);
   const reservationHeld = input.reservationHeld === true;
   if (!reservationHeld) {
-    if (activeRunsByTurn.size + startingRunIds.size >= config.maxConcurrentRuns) throw new Error("Node concurrency limit reached");
+    if (runningAndStartingCount() >= config.maxConcurrentRuns) throw new Error("Node concurrency limit reached");
     startingRunIds.add(input.runId);
   } else if (!startingRunIds.has(input.runId)) {
     throw new Error("Run reservation was lost before the task started");
@@ -941,7 +956,7 @@ async function executeCommand(commandId: string, command: ControlCommand): Promi
       break;
     }
     case "conversation.start": {
-      if (activeRunsByTurn.size + startingRunIds.size >= config.maxConcurrentRuns) throw new Error("Node concurrency limit reached");
+      if (runningAndStartingCount() >= config.maxConcurrentRuns) throw new Error("Node concurrency limit reached");
       const workspace = workspaceFor(command.workspaceId);
       startingRunIds.add(command.runId);
       try {
@@ -1110,6 +1125,7 @@ function connect(): void {
   socket = nextSocket;
 
   nextSocket.on("open", () => {
+    const supportsTemporaryQuestions = config.runtime === "codex" && supportsSideChats(codexVersion());
     send({
       type: "agent.hello",
       protocolVersion: CONTROL_PROTOCOL_VERSION,
@@ -1127,7 +1143,7 @@ function connect(): void {
         maxConcurrentRuns: config.maxConcurrentRuns,
         workspaces: config.workspaces,
         models: availableModels,
-        capabilities: [WORKSPACE_FILE_READ_CAPABILITY, QUOTA_READ_CAPABILITY, ATTACHMENT_CONTEXT_CAPABILITY, ...maintenance.capabilities, ...(config.runtime === "codex" ? [QUOTA_RESET_CAPABILITY] : []), ...(availableModels.some((model) => model.supportsFastMode) ? [FAST_MODE_CAPABILITY] : []), ...(nodeTerminals.available ? [TERMINAL_PTY_CAPABILITY, TERMINAL_WORKSPACE_CAPABILITY] : []), ...(nodeFiles ? [NODE_FILES_CAPABILITY, NODE_FILES_MKDIR_CAPABILITY, NODE_FILES_DELETE_CAPABILITY] : []), ...(nodeFiles?.direct.available ? [NODE_FILES_DIRECT_CAPABILITY] : [])],
+        capabilities: [WORKSPACE_FILE_READ_CAPABILITY, QUOTA_READ_CAPABILITY, ATTACHMENT_CONTEXT_CAPABILITY, ...maintenance.capabilities, ...(config.runtime === "codex" ? [QUOTA_RESET_CAPABILITY] : []), ...(supportsTemporaryQuestions ? [CODEX_SIDE_CHAT_CAPABILITY] : []), ...(availableModels.some((model) => model.supportsFastMode) ? [FAST_MODE_CAPABILITY] : []), ...(nodeTerminals.available ? [TERMINAL_PTY_CAPABILITY, TERMINAL_WORKSPACE_CAPABILITY, TERMINAL_SESSION_CAPABILITY] : []), ...(nodeFiles ? [NODE_FILES_CAPABILITY, NODE_FILES_MKDIR_CAPABILITY, NODE_FILES_DELETE_CAPABILITY] : []), ...(nodeFiles?.direct.available ? [NODE_FILES_DIRECT_CAPABILITY] : [])],
       },
     });
   });
@@ -1138,6 +1154,8 @@ function connect(): void {
       const message = parseControlMessage(data.toString());
       if (message.type === "control.agentMaintenance") {
         void maintenance.run(message);
+      } else if (message.type === "control.sideChat") {
+        if (config.runtime === "codex" && supportsSideChats(codexVersion())) sideChats.handle(message);
       } else if (message.type === "control.nodeTool") {
         if (message.command.action === "reset") {
           nodeTerminals.reset(); nodeFiles?.reset(); toolGeneration = message.generation;
@@ -1175,7 +1193,7 @@ function connect(): void {
           send({
             type: "agent.heartbeat",
             bootId,
-            activeRuns: activeRunsByTurn.size,
+            activeRuns: activeRunsByTurn.size + sideChats.activeCount,
             sentAt: timestamp(),
           });
         }, message.heartbeatIntervalMs);
@@ -1231,7 +1249,11 @@ function connect(): void {
   });
 
   nextSocket.on("close", (code, reason) => {
-    if (socket === nextSocket) { nodeTerminals.reset(); nodeFiles?.reset(); toolGeneration = ""; socket = null; }
+    let sideChatsDrained: Promise<void> | undefined;
+    if (socket === nextSocket) {
+      nodeTerminals.reset(); nodeFiles?.reset(); toolGeneration = ""; socket = null;
+      sideChatsDrained = sideChats.disconnect();
+    }
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     heartbeatTimer = null;
     if (reconnectStabilityTimer) clearTimeout(reconnectStabilityTimer);
@@ -1257,7 +1279,12 @@ function connect(): void {
     console.warn(
       `[agent] control connection closed (${code} ${reason.toString()})${diagnostic ? `；${diagnostic}` : ""}; reconnecting in ${delay}ms`,
     );
-    reconnectTimer = setTimeout(connect, delay);
+    // Control Plane forgets the disconnected side turns, so finish their local
+    // cancellation before it can dispatch ordinary runs against those slots.
+    reconnectTimer = setTimeout(() => {
+      if (sideChatsDrained) void sideChatsDrained.then(connect);
+      else connect();
+    }, delay);
   });
 
   nextSocket.on("error", (error) => console.error("[agent] websocket error", formatErrorChain(error)));

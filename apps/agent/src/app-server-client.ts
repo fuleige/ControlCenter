@@ -235,8 +235,8 @@ export class AppServerClient extends EventEmitter {
   }
 
   async start(): Promise<void> {
-    if (this.process) return;
     if (this.starting) return this.starting;
+    if (this.process) return;
     this.starting = this.startInternal();
     try {
       await this.starting;

@@ -1,5 +1,7 @@
 import os from 'node:os';
+import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { NodeToolEvent } from '@controller-center/protocol';
 import { NodeTerminals } from './node-terminals.js';
@@ -30,6 +32,37 @@ describe('real node PTY', () => {
     manager.handle({ action: 'terminal.close', id }, 'test');
     manager.handle({ action: 'terminal.open', id, cols: 80, rows: 24 }, 'test');
     expect(events).toHaveLength(0);
+  });
+  it('keeps a managed Shell when the Agent reconnects and limits its detached output history', async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'cc-retained-pty-'));
+    const events: NodeToolEvent[] = [];
+    const manager = new NodeTerminals(directory, (event, generation) => {
+      events.push(event);
+      if (event.action === 'terminal.session.output') queueMicrotask(() => manager.handle({ action: 'terminal.session.ack',
+        id: event.id, attachmentId: event.attachmentId, bytes: event.bytes }, generation));
+      return true;
+    });
+    try {
+      expect(await manager.initialize()).toBe(true);
+      const id = randomUUID(), first = randomUUID(), second = randomUUID();
+      manager.handle({ action: 'terminal.session.open', id, cols: 160, rows: 30, workspaceId: 'workspace', conversationId: 'conversation' }, 'before');
+      manager.handle({ action: 'terminal.session.attach', id, attachmentId: first }, 'before');
+      const output = (attachmentId: string) => events.flatMap((event) => event.action === 'terminal.session.output' && event.attachmentId === attachmentId ? [event.data] : []).join('');
+      manager.handle({ action: 'terminal.session.input', id, attachmentId: first, data: `printf 'CC_%s=%s\n' PID "$$"\r` }, 'before');
+      await expect.poll(() => output(first)).toMatch(/CC_PID=\d+/u);
+      const pid = /CC_PID=(\d+)/u.exec(output(first))![1];
+      manager.handle({ action: 'terminal.session.input', id, attachmentId: first,
+        data: `sleep 0.3; awk 'BEGIN { for (i=1;i<=4200;i++) printf "Line-%04d %0100d\\n", i, i }'; touch complete\r` }, 'before');
+      manager.reset();
+      await expect.poll(async () => stat(path.join(directory, 'complete')).then(() => true, () => false)).toBe(true);
+      manager.handle({ action: 'terminal.session.list' }, 'after');
+      expect(events.at(-1)).toMatchObject({ action: 'terminal.session.list', sessions: [{ id, conversationId: 'conversation', workspaceId: 'workspace' }] });
+      manager.handle({ action: 'terminal.session.attach', id, attachmentId: second }, 'after');
+      await expect.poll(() => output(second)).toContain('Line-4200');
+      expect(output(second)).not.toContain('Line-0001');
+      manager.handle({ action: 'terminal.session.input', id, attachmentId: second, data: `printf 'CC_%s=%s\n' RESUMED "$$"\r` }, 'after');
+      await expect.poll(() => output(second)).toContain(`CC_RESUMED=${pid}`);
+    } finally { manager.dispose(); await rm(directory, { recursive: true, force: true }); }
   });
   it('starts in the requested workspace and reports an unusable one', async () => {
     const events: NodeToolEvent[] = [];

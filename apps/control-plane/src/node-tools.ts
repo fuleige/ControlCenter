@@ -8,11 +8,12 @@ import type { WebSocket } from 'ws';
 import {
   NODE_FILES_CAPABILITY, NODE_FILES_DELETE_CAPABILITY, NODE_FILES_DIRECT_CAPABILITY, NODE_FILES_MKDIR_CAPABILITY,
   DEFAULT_NODE_FILES_STUN_URLS, NODE_FILE_DELETE_MAX_ENTRIES, NODE_FILE_DELETE_TIMEOUT_MS, TERMINAL_PTY_CAPABILITY, TERMINAL_WORKSPACE_CAPABILITY, NODE_TOOL_LEASE_MS, TERMINAL_FRAME_BYTES, TERMINAL_WINDOW_BYTES,
-  isRecord, type AgentNodeToolMessage, type NodeToolCommand, type NodeFileTaskView,
+  TERMINAL_SESSION_CAPABILITY, isRecord, type AgentNodeToolMessage, type NodeToolCommand, type NodeFileTaskView, type TerminalSessionEvent,
   type NodeUploadTarget, type NodeDownloadSource, type NodeFileDeleteRequest, type NodeFileRpcResult, type NodeFileSignal, type NodeFileTransport,
 } from '@controller-center/protocol';
 import { fileName, filePath, fileSize, hashFile, readableError, validHash, writeChunk } from '@controller-center/node-files';
 import type { AgentConnections } from './connections.js';
+import { TerminalSessions } from './terminal-sessions.js';
 
 interface Options {
   directory: string; sqlite: DatabaseSync; connections: AgentConnections; publicOrigin: string; allowedOrigins: string[];
@@ -20,6 +21,7 @@ interface Options {
   quotaBytes?: number; reserveBytes?: number; terminalLimit?: number; fileLimit?: number; leaseMs?: number;
   stunUrls?: string[] | undefined;
   underMaintenance?: (nodeId: string) => boolean;
+  terminalConversation?: (id: string) => { nodeId: string; workspaceId: string; title: string } | null;
 }
 interface Page {
   id: string; nodeId: string; sessionId: string; request: FastifyRequest; expires: number;
@@ -56,6 +58,7 @@ function safeSend(socket: WebSocket, value: unknown): boolean {
 export class NodeTools {
   private readonly generations = new Map<string, string>();
   private readonly terminals = new Map<string, Terminal>();
+  private readonly terminalSessions: TerminalSessions;
   private readonly pages = new Map<string, Page>();
   private readonly tasks = new Map<string, Task>();
   private readonly pending = new Map<string, Pending>();
@@ -85,6 +88,16 @@ export class NodeTools {
       if (/^[a-f0-9-]{36}\.part$/i.test(name)) this.startupCleanup.add(name.slice(0, -5));
     }
     this.cleanupStartup();
+    this.terminalSessions = new TerminalSessions(app, {
+      authorize: (request) => options.session(request, true),
+      requireSocket: (request) => this.socketAuth(request, TERMINAL_SESSION_CAPABILITY),
+      requireNode: (nodeId) => this.requireNode(nodeId, TERMINAL_SESSION_CAPABILITY),
+      supported: (nodeId) => this.generations.has(nodeId) && options.connections.hasCapability(nodeId, TERMINAL_SESSION_CAPABILITY),
+      send: (nodeId, command) => this.send(nodeId, command),
+      conversation: (id) => options.terminalConversation?.(id) ?? null,
+      legacyCount: (nodeId) => [...this.terminals.values()].filter((terminal) => terminal.nodeId === nodeId).length,
+      failure, limit: this.terminalLimit,
+    });
     this.routes();
     this.timer = setInterval(() => { void this.tick().catch((error) => this.app.log.error({ error: readableError(error) }, 'Node tools cleanup failed')); }, Math.min(15_000, this.leaseMs / 3));
     this.timer.unref();
@@ -94,8 +107,10 @@ export class NodeTools {
     if (!this.options.connections.hasCapability(nodeId, TERMINAL_PTY_CAPABILITY) && !this.options.connections.hasCapability(nodeId, NODE_FILES_CAPABILITY)) return;
     const generation = randomUUID(); this.generations.set(nodeId, generation);
     this.options.connections.send(nodeId, { type: 'control.nodeTool', generation, command: { action: 'reset' } });
+    this.terminalSessions.connected(nodeId);
   }
   nodeDisconnected(nodeId: string): void {
+    this.terminalSessions.disconnected(nodeId);
     for (const terminal of this.terminals.values()) if (terminal.nodeId === nodeId) this.closeTerminal(terminal, '节点连接已断开');
     for (const task of this.tasks.values()) if (task.nodeId === nodeId && !ended.has(task.view.status) && (task.view.status !== 'ready' || task.view.transport === 'direct')) {
       this.failTask(task, task.view.direction === 'upload' && task.started ? '提交结果不确定，请检查目标文件；节点连接已断开' : '节点连接已断开，文件任务已中断');
@@ -107,8 +122,12 @@ export class NodeTools {
     for (const page of this.pages.values()) if (page.nodeId === nodeId) { page.direct = null; if (page.socket) safeSend(page.socket, { action: 'files.direct.closed' }); }
   }
   handleAgent(nodeId: string, message: AgentNodeToolMessage): void {
-    if (message.generation !== this.generations.get(nodeId) || !isRecord(message.event)) return;
+    if (message.generation !== this.generations.get(nodeId) || !isRecord(message.event) || typeof message.event.action !== 'string') return;
     const event = message.event;
+    if (event.action.startsWith('terminal.session.')) {
+      if (this.options.connections.hasCapability(nodeId, TERMINAL_SESSION_CAPABILITY)) this.terminalSessions.handle(nodeId, event as TerminalSessionEvent);
+      return;
+    }
     if (event.action === 'files.direct.signal' || event.action === 'files.direct.ready') {
       const page = this.pages.get(event.pageId);
       if (!page || page.nodeId !== nodeId || page.direct?.id !== event.connectionId || page.expires <= Date.now() || !this.options.session(page.request)) return;
@@ -179,7 +198,7 @@ export class NodeTools {
     if (this.options.underMaintenance?.(nodeId)) throw failure('节点正在维护，请稍后再试', 409);
   }
   hasActiveWork(nodeId: string): boolean {
-    return this.deleting.has(nodeId) || [...this.terminals.values()].some(terminal => terminal.nodeId === nodeId)
+    return this.deleting.has(nodeId) || this.terminalSessions.count(nodeId) > 0 || [...this.terminals.values()].some(terminal => terminal.nodeId === nodeId)
       || [...this.tasks.values()].some(task => task.nodeId === nodeId && !ended.has(task.view.status)
         && (task.view.status !== 'ready' || task.view.transport === 'direct'));
   }
@@ -304,6 +323,7 @@ export class NodeTools {
   }
   private async tick(): Promise<void> {
     if (this.closing) return;
+    this.terminalSessions.tick();
     const now = Date.now(); this.cleanupStartup();
     for (const terminal of this.terminals.values()) {
       const session = this.options.session(terminal.request, true);
@@ -327,11 +347,13 @@ export class NodeTools {
     }
   }
   async revokeSession(id: string): Promise<void> {
+    this.terminalSessions.revoke(id);
     for (const terminal of this.terminals.values()) if (terminal.sessionId === id) this.closeTerminal(terminal, '登录已退出');
     for (const page of this.pages.values()) if (page.sessionId === id) await this.expirePage(page, 'logout');
   }
   async close(): Promise<void> {
     this.closing = true; clearInterval(this.timer);
+    this.terminalSessions.shutdown();
     for (const terminal of this.terminals.values()) this.closeTerminal(terminal, '控制中心正在关闭');
     for (const page of this.pages.values()) await this.expirePage(page, 'control-plane-shutdown');
     for (const task of this.tasks.values()) {
@@ -486,13 +508,14 @@ export class NodeTools {
       this.session(request); const nodeId = request.params.nodeId;
       return { online: this.options.connections.has(nodeId), terminal: this.options.connections.hasCapability(nodeId, TERMINAL_PTY_CAPABILITY),
         terminalWorkspace: this.options.connections.hasCapability(nodeId, TERMINAL_WORKSPACE_CAPABILITY),
+        terminalSessions: this.options.connections.hasCapability(nodeId, TERMINAL_SESSION_CAPABILITY),
         files: this.options.connections.hasCapability(nodeId, NODE_FILES_CAPABILITY), direct: this.options.connections.hasCapability(nodeId, NODE_FILES_DIRECT_CAPABILITY) };
     });
     app.get<{ Params: { nodeId: string } }>('/api/node-tools/nodes/:nodeId/terminal', {
       websocket: true, preValidation: async (request) => this.socketAuth(request, TERMINAL_PTY_CAPABILITY),
     }, (socket: WebSocket, request) => {
       const nodeId = request.params.nodeId;
-      if ([...this.terminals.values()].filter((terminal) => terminal.nodeId === nodeId).length >= this.terminalLimit) {
+      if (this.terminalSessions.count(nodeId) + [...this.terminals.values()].filter((terminal) => terminal.nodeId === nodeId).length >= this.terminalLimit) {
         safeSend(socket, { action: 'terminal.error', error: `节点最多同时打开 ${this.terminalLimit} 个终端` }); socket.close(); return;
       }
       const terminal: Terminal = { id: randomUUID(), nodeId, socket, request, sessionId: this.session(request).id, generation: this.generations.get(nodeId)!,

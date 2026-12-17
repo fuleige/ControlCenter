@@ -1,9 +1,21 @@
-import { NODE_FILE_DELETE_TIMEOUT_MS, type NodeCreatedDirectory, type NodeDirectory, type NodeFileDeleteRequest, type NodeFileDeleteResult, type NodeFileTaskView, type NodeUploadTarget, type NodeFileSignal, type NodeFileTransport } from '@controller-center/protocol';
+import { NODE_FILE_DELETE_TIMEOUT_MS, type NodeCreatedDirectory, type NodeDirectory, type NodeFileDeleteRequest, type NodeFileDeleteResult, type NodeFileTaskView, type NodeUploadTarget, type NodeFileSignal, type NodeFileTransport, type TerminalSessionView } from '@controller-center/protocol';
 import { API_URL, ApiError, api } from './api';
-export interface ToolInfo { online: boolean; terminal: boolean; files: boolean; /** The Agent opens terminals in a chosen workspace. */ terminalWorkspace?: boolean }
+export interface ToolInfo { online: boolean; terminal: boolean; files: boolean; terminalWorkspace?: boolean; terminalSessions?: boolean }
 export const toolInfo = (nodeId: string) => api<ToolInfo>(`/api/node-tools/nodes/${encodeURIComponent(nodeId)}/info`, { signal: AbortSignal.timeout(30_000) });
 export function socketUrl(endpoint: string): string {
   const url = new URL(`${API_URL}${endpoint}`, window.location.href); url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'; return url.toString();
+}
+export const terminalSessionsPath = (nodeId: string) => `/api/node-tools/nodes/${encodeURIComponent(nodeId)}/terminal-sessions`;
+export const listTerminalSessions = (nodeId: string, signal: AbortSignal) => api<{ sessions: TerminalSessionView[] }>(terminalSessionsPath(nodeId), { signal });
+export function createTerminalSession(nodeId: string, body: { id: string; cols: number; rows: number; workspaceId: string | null; conversationId: string | null }, signal: AbortSignal) {
+  return api<{ session: TerminalSessionView }>(terminalSessionsPath(nodeId), { method: 'POST', body: JSON.stringify(body), signal });
+}
+export function newTerminalId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6]! & 15) | 64;
+  bytes[8] = (bytes[8]! & 63) | 128;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 export const createFilePage = (nodeId: string) => api<{ pageId: string; direct: boolean; mkdir?: boolean; deleteEntries?: boolean; stunUrls: string[] }>(`/api/node-tools/nodes/${encodeURIComponent(nodeId)}/pages`, { method: 'POST', signal: AbortSignal.timeout(30_000) });
 export function nodeFilesPath(nodeId: string, filePath: string): string {

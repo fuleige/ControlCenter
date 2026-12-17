@@ -1,6 +1,8 @@
 export * from './node-tools.js';
 export * from './agent-maintenance.js';
 import type { AgentNodeToolMessage, ControlNodeToolMessage } from './node-tools.js';
+import type { AgentSideChatMessage, ControlSideChatMessage } from './side-chat.js';
+export * from './side-chat.js';
 import type { AgentMaintenanceMessage, ControlAgentMaintenanceMessage } from './agent-maintenance.js';
 export const CONTROL_PROTOCOL_VERSION = 5 as const;
 export const WORKSPACE_FILE_READ_CAPABILITY = "workspace_file_read_v1" as const;
@@ -362,6 +364,7 @@ export interface AgentDurableMessage {
 
 export type AgentToControlMessage =
   | AgentNodeToolMessage
+  | AgentSideChatMessage
   | AgentMaintenanceMessage
   | AgentHelloMessage
   | AgentHeartbeatMessage
@@ -523,6 +526,7 @@ export interface ControlWorkspaceSyncMessage {
 
 export type ControlToAgentMessage =
   | ControlNodeToolMessage
+  | ControlSideChatMessage
   | ControlAgentMaintenanceMessage
   | ControlCommandMessage
   | ControlWelcomeMessage
@@ -545,6 +549,7 @@ export function parseAgentMessage(input: string): AgentToControlMessage {
   }
   if (
     value.type !== "agent.nodeTool" &&
+    value.type !== "agent.sideChat" &&
     value.type !== "agent.maintenance" &&
     value.type !== "agent.hello" &&
     value.type !== "agent.heartbeat" &&
@@ -567,6 +572,7 @@ export function parseControlMessage(input: string): ControlToAgentMessage {
   }
   if (
     value.type !== "control.nodeTool" &&
+    value.type !== "control.sideChat" &&
     value.type !== "control.agentMaintenance" &&
     value.type !== "control.command" &&
     value.type !== "control.welcome" &&

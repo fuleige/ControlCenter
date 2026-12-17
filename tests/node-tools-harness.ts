@@ -7,14 +7,14 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { NODE_FILES_CAPABILITY, NODE_FILES_DELETE_CAPABILITY, NODE_FILES_DIRECT_CAPABILITY, NODE_FILES_MKDIR_CAPABILITY, TERMINAL_PTY_CAPABILITY, type NodeToolEvent, type ControlNodeToolMessage } from '@controller-center/protocol';
+import { NODE_FILES_CAPABILITY, NODE_FILES_DELETE_CAPABILITY, NODE_FILES_DIRECT_CAPABILITY, NODE_FILES_MKDIR_CAPABILITY, TERMINAL_PTY_CAPABILITY, TERMINAL_SESSION_CAPABILITY, TERMINAL_WORKSPACE_CAPABILITY, type NodeToolEvent, type ControlNodeToolMessage } from '@controller-center/protocol';
 import { AgentConnections } from '../apps/control-plane/src/connections.js';
 import { NodeToolError, NodeTools } from '../apps/control-plane/src/node-tools.js';
 import { NodeFiles } from '../apps/agent/src/node-files.js';
 import { NodeTerminals } from '../apps/agent/src/node-terminals.js';
 import { OutboundNetwork } from '../apps/agent/src/outbound-network.js';
 
-export async function nodeToolsHarness(options: { leaseMs?: number; quotaBytes?: number; fileLimit?: number; webDirectory?: string; direct?: boolean; stunUrls?: string[] | undefined } = {}) {
+export async function nodeToolsHarness(options: { leaseMs?: number; quotaBytes?: number; fileLimit?: number; webDirectory?: string; direct?: boolean; stunUrls?: string[] | undefined; retainedTerminals?: boolean } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'cc-node-tools-'));
   const app = Fastify();
   app.setErrorHandler((error, request, reply) => {
@@ -33,6 +33,7 @@ export async function nodeToolsHarness(options: { leaseMs?: number; quotaBytes?:
   let tools: NodeTools;
   app.get('/test/agent', { websocket: true }, (socket) => {
     connections.set('node', 'boot', socket, [NODE_FILES_CAPABILITY, NODE_FILES_MKDIR_CAPABILITY, TERMINAL_PTY_CAPABILITY,
+      ...(options.retainedTerminals ? [TERMINAL_SESSION_CAPABILITY, TERMINAL_WORKSPACE_CAPABILITY] : []),
       ...('deleteEntries' in Files.prototype ? [NODE_FILES_DELETE_CAPABILITY] : []), ...(options.direct ? [NODE_FILES_DIRECT_CAPABILITY] : [])]);
     tools.nodeConnected('node');
     socket.on('message', (raw) => { if (connections.isCurrent('node', socket)) tools.handleAgent('node', JSON.parse(raw.toString())); });
@@ -51,7 +52,7 @@ export async function nodeToolsHarness(options: { leaseMs?: number; quotaBytes?:
   // Register first; resolve publicOrigin to the actual ephemeral port before any transfer starts.
   const toolOptions = { directory: path.join(directory, 'stage'), sqlite, connections, publicOrigin: '',
     allowedOrigins: ['http://127.0.0.1:5175', 'http://localhost:5175'], session,
-    reserveBytes: 1, stunUrls: [], ...options };
+    reserveBytes: 1, stunUrls: [], terminalConversation: (id: string) => id === 'conversation-one' ? { nodeId: 'node', workspaceId: 'workspace-one', title: '测试对话' } : null, ...options };
   tools = new NodeTools(app, toolOptions);
   connections.onDisconnect = (nodeId) => tools.nodeDisconnected(nodeId);
   const origin = await app.listen({ host: '127.0.0.1', port: 0 }); toolOptions.publicOrigin = origin; toolOptions.allowedOrigins.push(origin);

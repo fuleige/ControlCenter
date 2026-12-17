@@ -141,6 +141,8 @@ export interface MessagePage {
   nextCursor: MessageListCursor | null;
 }
 
+const messageRoleOrder = "CASE role WHEN 'user' THEN 0 ELSE 1 END";
+
 export interface RunRecord {
   id: string;
   conversationId: string;
@@ -1809,7 +1811,16 @@ export class ControlDatabase {
     `).get(nodeId, text(workspace, "path")));
   }
 
-  canDispatchQueuedRun(nodeId: string, conversationId: string): boolean {
+  latestCompletedTurnId(conversationId: string): string | null {
+    const row = this.sqlite.prepare(`
+      SELECT remote_turn_id FROM runs
+      WHERE conversation_id = ? AND status = 'completed' AND remote_turn_id IS NOT NULL
+      ORDER BY created_at DESC, rowid DESC LIMIT 1
+    `).get(conversationId) as Row | undefined;
+    return row ? text(row, "remote_turn_id") : null;
+  }
+
+  canDispatchQueuedRun(nodeId: string, conversationId: string | null, reserved = 0): boolean {
     const node = this.sqlite.prepare("SELECT max_concurrent_runs FROM nodes WHERE id = ?").get(nodeId) as Row | undefined;
     if (!node) return false;
     const active = this.sqlite.prepare(`
@@ -1821,7 +1832,7 @@ export class ControlDatabase {
       WHERE c.node_id = ?
         AND r.status IN ('dispatching', 'running', 'waiting_approval', 'recovering')
     `).get(conversationId, nodeId) as Row;
-    return Number(active.node_count) < Number(node.max_concurrent_runs)
+    return Number(active.node_count) + reserved < Number(node.max_concurrent_runs)
       && Number(active.conversation_count ?? 0) === 0;
   }
 
@@ -1984,16 +1995,15 @@ export class ControlDatabase {
 
   listMessagePage(conversationId: string, limit: number, before?: MessageListCursor): MessagePage {
     const normalizedLimit = Math.max(1, Math.min(100, Math.trunc(limit)));
-    const roleOrder = "CASE role WHEN 'user' THEN 0 ELSE 1 END";
     const rows = (before
       ? this.sqlite.prepare(`
           SELECT * FROM messages
           WHERE conversation_id = ? AND (
             created_at < ?
-            OR (created_at = ? AND ${roleOrder} < ?)
-            OR (created_at = ? AND ${roleOrder} = ? AND id < ?)
+            OR (created_at = ? AND ${messageRoleOrder} < ?)
+            OR (created_at = ? AND ${messageRoleOrder} = ? AND id < ?)
           )
-          ORDER BY created_at DESC, ${roleOrder} DESC, id DESC
+          ORDER BY created_at DESC, ${messageRoleOrder} DESC, id DESC
           LIMIT ?
         `).all(
           conversationId,
@@ -2008,7 +2018,7 @@ export class ControlDatabase {
       : this.sqlite.prepare(`
           SELECT * FROM messages
           WHERE conversation_id = ?
-          ORDER BY created_at DESC, ${roleOrder} DESC, id DESC
+          ORDER BY created_at DESC, ${messageRoleOrder} DESC, id DESC
           LIMIT ?
         `).all(conversationId, normalizedLimit + 1)) as Row[];
     const pageRows = rows.slice(0, normalizedLimit);
@@ -2023,6 +2033,48 @@ export class ControlDatabase {
     return {
       data: pageRows.reverse().map((row) => this.messageFromRow(row)),
       nextCursor,
+    };
+  }
+
+  listUserDialoguePage(conversationId: string, direction: "previous" | "next" | "top", anchorId?: string):
+    { messageId: string | null; page: MessagePage } | null {
+    if (direction === "top") {
+      const rows = this.sqlite.prepare(`
+        SELECT * FROM messages WHERE conversation_id = ?
+        ORDER BY created_at, ${messageRoleOrder}, id
+        LIMIT 60
+      `).all(conversationId) as Row[];
+      return { messageId: null, page: { data: rows.map((row) => this.messageFromRow(row)), nextCursor: null } };
+    }
+
+    const comparison = direction === "previous" ? "<" : ">";
+    const order = direction === "previous" ? "DESC" : "ASC";
+    const target = this.sqlite.prepare(`
+      SELECT * FROM messages
+      WHERE conversation_id = ? AND role = 'user'
+        AND (trim(content, char(9, 10, 13, 32)) <> '' OR json_array_length(attachment_ids_json) > 0)
+        AND (created_at, 0, id) ${comparison} (
+          SELECT created_at, ${messageRoleOrder}, id FROM messages WHERE conversation_id = ? AND id = ?
+        )
+      ORDER BY created_at ${order}, id ${order}
+      LIMIT 1
+    `).get(conversationId, conversationId, anchorId ?? "") as Row | undefined;
+    if (!target) return null;
+
+    const message = this.messageFromRow(target);
+    const earlier = this.listMessagePage(conversationId, 12, { createdAt: message.createdAt, roleOrder: 0, id: message.id });
+    const later = this.sqlite.prepare(`
+      SELECT * FROM messages
+      WHERE conversation_id = ? AND (created_at, ${messageRoleOrder}, id) > (?, 0, ?)
+      ORDER BY created_at, ${messageRoleOrder}, id
+      LIMIT ?
+    `).all(conversationId, message.createdAt, message.id, 59 - earlier.data.length) as Row[];
+    return {
+      messageId: message.id,
+      page: {
+        data: [...earlier.data, message, ...later.map((row) => this.messageFromRow(row))],
+        nextCursor: earlier.nextCursor,
+      },
     };
   }
 

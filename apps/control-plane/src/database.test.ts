@@ -25,6 +25,44 @@ describe("ControlDatabase", () => {
     database.close();
   });
 
+  it("locates user dialogue in either direction and loads the actual start of a long conversation", () => {
+    const database = new ControlDatabase(":memory:");
+    const at = "2026-09-09T10:00:00.000Z";
+    database.upsertNode({
+      id: "node", name: "Build host", platform: "linux", arch: "x64", agentVersion: "0.1.0",
+      codexVersion: "codex-cli 0.153.0", maxConcurrentRuns: 1,
+      workspaces: [{ id: "repo", name: "Repository", path: "/repo", source: "default", isDefault: true }],
+    }, "boot", at);
+    const conversation = {
+      id: "chat", nodeId: "node", workspaceId: "repo", title: "Long conversation",
+      model: null, effort: null, clientRequestId: "request", remoteThreadId: null, status: "ready" as const, error: null,
+      pinnedAt: null, latestRunStatus: null, tokenUsage: null, compaction: null, createdAt: at, updatedAt: at,
+    };
+    database.createConversation(conversation);
+    for (let index = 0; index < 90; index++) {
+      database.upsertMessageSnapshot({
+        type: "message.snapshot", messageId: `reply-${String(index).padStart(2, "0")}`, conversationId: "chat",
+        runId: null, role: "assistant", revision: 1, content: "A reply", complete: true, occurredAt: at,
+      });
+    }
+    database.insertUserMessage({ id: "first", conversationId: "chat", runId: null, content: "We chose this design.", createdAt: at });
+    const later = "2026-09-09T10:00:01.000Z";
+    database.insertUserMessage({ id: "blank", conversationId: "chat", runId: null, content: "\n\t ", createdAt: later });
+    database.insertUserMessage({ id: "last", conversationId: "chat", runId: null, content: "", attachmentIds: ["diagram"], createdAt: later });
+    expect(database.listUserDialoguePage("chat", "previous", "reply-40")?.messageId).toBe("first");
+    const next = database.listUserDialoguePage("chat", "next", "first");
+    expect(next?.messageId).toBe("last");
+    expect(next?.page.data[0]?.id).toBe("reply-79");
+    expect(next?.page.nextCursor?.id).toBe("reply-79");
+    expect(database.listUserDialoguePage("chat", "previous", "first")).toBeNull();
+    expect(database.listUserDialoguePage("chat", "next", "last")).toBeNull();
+    const top = database.listUserDialoguePage("chat", "top");
+    expect(top?.page.data).toHaveLength(60);
+    expect(top?.page.data[0]?.id).toBe("first");
+    expect(top?.page.nextCursor).toBeNull();
+    database.close();
+  });
+
   it("projects node, conversation, run, message, notification, setting, and approval state", () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), "control-plane-test-"));
     directories.push(directory);

@@ -16,6 +16,7 @@ import {
   type RefObject,
 } from "react";
 import { NodeToolButtons, openNodeTerminal } from "./NodeToolButtons";
+import { ConversationTerminal } from "./ConversationTerminal";
 import { AgentMaintenanceDialog } from "./AgentMaintenanceDialog";
 import { nodeFilesPath } from "./node-tools-api";
 import { ToolIcon } from "./node-tools-ui";
@@ -25,6 +26,8 @@ import { NodeQuotaDialog } from "./NodeQuotaDialog";
 import { runtimeDefaults, runtimeLabel, supportsFastMode } from "./conversation-options";
 import { OutputSpeed } from "./OutputSpeed";
 import { RuntimeIcon } from "./RuntimeIcon";
+import { SideChatPanel } from "./SideChatPanel";
+import { CODEX_SIDE_CHAT_CAPABILITY, TERMINAL_SESSION_CAPABILITY, type TerminalSessionView } from "@controller-center/protocol";
 import { groupNodeMachines, machineRuntimeLabels, mergeMachineWorkspaces, type MachineWorkspace, type NodeMachine } from "./node-machines";
 import { agentPackageTargetLabel, macOSPackageVerification, selectAgentPackage } from "./agent-package-ui";
 const NodeToolsPage = lazy(() => import("./NodeToolsPage"));
@@ -60,6 +63,7 @@ import {
   getAgentPackageInfo,
   getSettings,
   getTaskCenter,
+  getUserDialogue,
   interruptRun,
   isWorkspaceConcurrencyConflict,
   listConversations,
@@ -114,6 +118,7 @@ import type {
   Run,
   TaskCenterEntry,
   TaskCenterPolicy,
+  UserDialogueDirection,
   Workspace,
   WorkspaceFileDescriptor,
 } from "./types";
@@ -154,6 +159,7 @@ export const conversationCacheLimit = 300;
 const recentMessagePageSize = 60;
 export const messageHistoryCacheLimit = 500;
 const timelineBottomThreshold = 96;
+const dialogueHoldDelayMs = 350;
 const mobileLayoutMaxWidth = 840;
 
 function isTimelineAwayFromBottom(element: HTMLElement): boolean {
@@ -1806,6 +1812,7 @@ function NodePanel({
   onOpenTasks,
   onOpenSettings,
   toolWorkspace,
+  onOpenTerminal,
   onCloseMobile,
   quotaAlerts,
   reconnects,
@@ -1824,6 +1831,7 @@ function NodePanel({
   onOpenTasks: () => void;
   onOpenSettings: () => void;
   toolWorkspace: { id: string; name: string } | null;
+  onOpenTerminal: (nodeId: string, session: TerminalSessionView) => void | Promise<void>;
   /** Closes the node drawer on phones. */
   onCloseMobile: () => void;
   /** Quota windows near their limit, from results this browser has seen. */
@@ -1934,7 +1942,8 @@ function NodePanel({
                 </button>
               </div>
             </div>
-            {selectedId === node.id && <NodeToolButtons nodeId={node.id} online={node.status === "online"} workspace={toolWorkspace} />}
+            {selectedId === node.id && <NodeToolButtons key={node.id} nodeId={node.id} online={node.status === "online"} workspace={toolWorkspace}
+              supportsSessions={Boolean(node.capabilities?.includes(TERMINAL_SESSION_CAPABILITY))} openSession={(session) => onOpenTerminal(node.id, session)} />}
             {editingId === node.id && (
               <form className="node-rename" onSubmit={(event) => void saveName(event, node)}>
                 <div className="node-rename-head">
@@ -3536,6 +3545,10 @@ function ConversationFileHistoryPanel({
   </aside>;
 }
 
+interface ConversationTerminalSelection { sessionId: string | null; key: string }
+type DialogueScrollDirection = Exclude<UserDialogueDirection, "top">;
+interface DialogueArrowHold { pointerId: number; timer: number; frame: number; scrolling: boolean }
+
 function ChatPanel({
   detail,
   node,
@@ -3543,6 +3556,7 @@ function ChatPanel({
   onRefresh,
   onLoadEarlier,
   onReturnLatest,
+  onNavigateUserDialogue,
   viewingHistoricalMessages,
   onBack,
   onNew,
@@ -3553,6 +3567,9 @@ function ChatPanel({
   composerFocusRequested,
   composerFocusAllowed,
   onConversationStarted,
+  terminalSelection,
+  onToggleTerminal,
+  onTerminalSession,
   settings,
 }: {
   detail: ConversationDetail | null;
@@ -3561,6 +3578,8 @@ function ChatPanel({
   onRefresh: () => void;
   onLoadEarlier: () => Promise<void>;
   onReturnLatest: () => Promise<void>;
+  onNavigateUserDialogue: (direction: UserDialogueDirection, anchorMessage: string | undefined, signal: AbortSignal) =>
+    Promise<{ messageId: string | null } | null>;
   viewingHistoricalMessages: boolean;
   onBack: () => void;
   onNew: () => void;
@@ -3573,6 +3592,9 @@ function ChatPanel({
   composerFocusRequested: RefObject<boolean>;
   composerFocusAllowed: boolean;
   onConversationStarted: (conversation: Conversation, run: Run, draftRequestId: string) => void;
+  terminalSelection: ConversationTerminalSelection | null;
+  onToggleTerminal: () => void;
+  onTerminalSession: (key: string, sessionId: string) => void;
   settings: GlobalSettings;
 }) {
   const [prompt, setPrompt] = useState("");
@@ -3591,17 +3613,27 @@ function ChatPanel({
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [returningLatest, setReturningLatest] = useState(false);
   const [loadEarlierError, setLoadEarlierError] = useState<string | null>(null);
+  const [dialogueJump, setDialogueJump] = useState<{ messageId: string | null } | null>(null);
+  const [highlightedDialogue, setHighlightedDialogue] = useState<string | null>(null);
+  const [dialogueNotice, setDialogueNotice] = useState<{ text: string; offerTop?: boolean } | null>(null);
+  const [navigatingDialogue, setNavigatingDialogue] = useState(false);
   const [showCompactConfirm, setShowCompactConfirm] = useState(false);
   const [showWorkspaceConcurrencyConfirm, setShowWorkspaceConcurrencyConfirm] = useState(false);
   const [compactSubmitting, setCompactSubmitting] = useState(false);
   const [compactionRequestId, setCompactionRequestId] = useState(newDraftRequestId);
   const [openedFiles, setOpenedFiles] = useState<ConversationOpenedFile[]>([]);
   const [fileHistoryOpen, setFileHistoryOpen] = useState(false);
+  const [sideChatOpen, setSideChatOpen] = useState(false);
   const [fileHistoryLoading, setFileHistoryLoading] = useState(false);
   const [fileHistoryError, setFileHistoryError] = useState<string | null>(null);
   const [deletingFileId, setDeletingFileId] = useState<string | null>(null);
   const timelineElement = useRef<HTMLDivElement>(null);
+  const timelineList = useRef<HTMLDivElement>(null);
+  const dialogueAnchor = useRef<string | null>(null);
+  const dialogueRequest = useRef<AbortController | null>(null);
+  const dialogueArrowHold = useRef<DialogueArrowHold | null>(null);
   const promptElement = useRef<HTMLTextAreaElement>(null);
+  const commaFocusedComposer = useRef(false);
   const promptComposing = useRef(false);
   const fileInputElement = useRef<HTMLInputElement>(null);
   const followStreamingOutput = useRef(true);
@@ -3665,6 +3697,7 @@ function ChatPanel({
     estimateSize: (index) => timeline[index]?.kind === "user" ? 66 : 84,
     getItemKey: (index) => timeline[index]?.id ?? index,
     overscan: 6,
+    scrollPaddingStart: Math.min(144, Math.round((timelineElement.current?.clientHeight ?? 0) / 4)),
     useFlushSync: false,
   });
 
@@ -3801,6 +3834,33 @@ function ChatPanel({
   }, []);
 
   useEffect(() => {
+    if (!dialogueNotice) return;
+    const timer = window.setTimeout(() => setDialogueNotice(null), 6_000);
+    return () => window.clearTimeout(timer);
+  }, [dialogueNotice]);
+
+  useEffect(() => {
+    if (!highlightedDialogue) return;
+    const timer = window.setTimeout(() => setHighlightedDialogue(null), 1_500);
+    return () => window.clearTimeout(timer);
+  }, [highlightedDialogue]);
+
+  useLayoutEffect(() => {
+    const element = timelineElement.current;
+    if (!dialogueJump || !element) return;
+    if (dialogueJump.messageId) {
+      const index = timeline.findIndex((entry) => entry.id === dialogueJump.messageId);
+      if (index < 0) return;
+      timelineVirtualizer.scrollToIndex(index, { align: "start" });
+    } else {
+      element.scrollTop = 0;
+    }
+    setHighlightedDialogue(dialogueJump.messageId);
+    setShowScrollToBottom(isTimelineAwayFromBottom(element));
+    setDialogueJump(null);
+  }, [dialogueJump, timeline, timelineVirtualizer]);
+
+  useEffect(() => {
     followStreamingOutput.current = true;
     timelinePositioned.current = false;
     programmaticTimelineScroll.current = false;
@@ -3813,6 +3873,7 @@ function ChatPanel({
     if (!initialPosition && !followStreamingOutput.current) return;
     programmaticTimelineScroll.current = true;
     const positionAtEnd = () => {
+      if (!followStreamingOutput.current) return;
       const element = timelineElement.current;
       if (element) element.scrollTop = element.scrollHeight;
       setShowScrollToBottom(false);
@@ -3848,6 +3909,7 @@ function ChatPanel({
     const timeline = timelineElement.current;
     const keepTimelineAtBottom = Boolean(timeline
       && !viewingHistoricalMessages
+      && dialogueAnchor.current === null
       && !isTimelineAwayFromBottom(timeline));
 
     input.style.height = "auto";
@@ -3862,9 +3924,183 @@ function ChatPanel({
   function scrollToTimelineBottom(): void {
     const element = timelineElement.current;
     if (!element) return;
+    dialogueAnchor.current = null;
+    setDialogueNotice(null);
     followStreamingOutput.current = true;
     setShowScrollToBottom(false);
     element.scrollTo({ top: element.scrollHeight, behavior: "auto" });
+  }
+
+  const scrollDialogueTimeline = useCallback((direction: DialogueScrollDirection, viewportFraction = 0.75): void => {
+    const element = timelineElement.current;
+    if (!element) return;
+    dialogueAnchor.current = null;
+    timelinePositioned.current = true;
+    setDialogueNotice(null);
+    setHighlightedDialogue(null);
+    const distance = element.clientHeight * viewportFraction;
+    element.scrollBy({ top: direction === "previous" ? -distance : distance, behavior: "auto" });
+    const awayFromBottom = isTimelineAwayFromBottom(element);
+    followStreamingOutput.current = !awayFromBottom;
+    setShowScrollToBottom(awayFromBottom);
+  }, []);
+
+  const releaseDialogueArrow = useCallback((pointerId?: number): void => {
+    const hold = dialogueArrowHold.current;
+    if (!hold || pointerId !== undefined && hold.pointerId !== pointerId) return;
+    window.clearTimeout(hold.timer);
+    window.cancelAnimationFrame(hold.frame);
+    dialogueArrowHold.current = null;
+  }, []);
+
+  useEffect(() => () => {
+    dialogueRequest.current?.abort();
+    releaseDialogueArrow();
+  }, [releaseDialogueArrow]);
+
+  useEffect(() => {
+    if (!composerFocusAllowed) return;
+    const handleChatShortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const comma = event.code === "Comma";
+      const pageKey = event.key === "PageUp" || event.key === "PageDown";
+      if (!comma && !pageKey || document.querySelector("dialog[open], [aria-modal='true']")) return;
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const pageFocused = target === document.body || target === document.documentElement;
+      if (comma) {
+        const input = promptElement.current;
+        if (!input || input.disabled || !pageFocused && target !== timelineElement.current) return;
+        event.preventDefault();
+        if (!event.repeat) {
+          commaFocusedComposer.current = true;
+          input.focus({ preventScroll: true });
+        }
+        return;
+      }
+      if (!conversationId || !pageFocused && !target.closest(".chat-pane")) return;
+      if (target.closest(".terminal-page, .side-chat-area, .conversation-files-panel, input, select, [contenteditable]")
+        || target instanceof HTMLTextAreaElement && target !== promptElement.current) return;
+      event.preventDefault();
+      scrollDialogueTimeline(event.key === "PageUp" ? "previous" : "next");
+    };
+    const releaseOnBlur = () => releaseDialogueArrow();
+    window.addEventListener("keydown", handleChatShortcut);
+    window.addEventListener("blur", releaseOnBlur);
+    return () => {
+      window.removeEventListener("keydown", handleChatShortcut);
+      window.removeEventListener("blur", releaseOnBlur);
+      releaseOnBlur();
+    };
+  }, [composerFocusAllowed, conversationId, scrollDialogueTimeline, releaseDialogueArrow]);
+
+  function pressDialogueArrow(event: React.PointerEvent<HTMLButtonElement>, direction: DialogueScrollDirection): void {
+    if (!event.isPrimary || event.button !== 0 || dialogueArrowHold.current) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const hold: DialogueArrowHold = { pointerId: event.pointerId, timer: 0, frame: 0, scrolling: false };
+    dialogueArrowHold.current = hold;
+    hold.timer = window.setTimeout(() => {
+      hold.scrolling = true;
+      let lastFrame = window.performance.now();
+      const step = (time: number) => {
+        scrollDialogueTimeline(direction, Math.max(0, Math.min(32, time - lastFrame)) * 0.0015);
+        lastFrame = time;
+        hold.frame = window.requestAnimationFrame(step);
+      };
+      hold.frame = window.requestAnimationFrame(step);
+    }, dialogueHoldDelayMs);
+  }
+
+  function finishDialogueArrowPress(event: React.PointerEvent<HTMLButtonElement>, direction: DialogueScrollDirection): void {
+    const hold = dialogueArrowHold.current;
+    if (!hold || hold.pointerId !== event.pointerId) return;
+    releaseDialogueArrow(event.pointerId);
+    if (hold.scrolling) return;
+    const bounds = event.currentTarget.getBoundingClientRect();
+    if (event.clientX >= bounds.left && event.clientX <= bounds.right && event.clientY >= bounds.top && event.clientY <= bounds.bottom) {
+      // Touch input can suppress the compatibility click after dragging a floating window.
+      void navigateDialogue(direction);
+    }
+  }
+
+  function handleTimelineKeyDown(event: React.KeyboardEvent<HTMLDivElement>): void {
+    if (event.target !== event.currentTarget || !composerFocusAllowed || event.defaultPrevented || event.nativeEvent.isComposing
+      || event.nativeEvent.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+      event.preventDefault();
+      scrollDialogueTimeline(event.key === "ArrowUp" ? "previous" : "next", 0.15);
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      event.preventDefault();
+      if (!event.repeat) void navigateDialogue(event.key === "ArrowLeft" ? "previous" : "next");
+    } else if (["Home", "End", " "].includes(event.key)) {
+      dialogueAnchor.current = null;
+    }
+  }
+
+  function jumpToDialogue(messageId: string | null): void {
+    dialogueAnchor.current = messageId;
+    followStreamingOutput.current = false;
+    timelinePositioned.current = true;
+    setDialogueJump({ messageId });
+  }
+
+  function showDialogueBoundary(direction: DialogueScrollDirection): void {
+    setDialogueNotice(direction === "previous"
+      ? { text: "没有更早的用户对话", offerTop: true }
+      : { text: "没有更新的用户对话" });
+  }
+
+  async function navigateDialogue(direction: UserDialogueDirection): Promise<void> {
+    const element = timelineElement.current;
+    const list = timelineList.current;
+    if (!element || !list || dialogueRequest.current || loadingEarlier || returningLatest) return;
+    setDialogueNotice(null);
+    let anchorMessage: string | undefined;
+    if (direction === "top") {
+      if (!detail?.messagePage.hasMore) {
+        jumpToDialogue(null);
+        return;
+      }
+    } else {
+      let anchorIndex = dialogueAnchor.current ? timeline.findIndex((entry) => entry.id === dialogueAnchor.current) : -1;
+      if (anchorIndex < 0) {
+        if (!viewingHistoricalMessages && followStreamingOutput.current) {
+          anchorIndex = timeline.length;
+        } else {
+          const offset = Math.max(0, element.getBoundingClientRect().top - list.getBoundingClientRect().top);
+          const row = timelineVirtualizer.getVirtualItemForOffset(offset);
+          anchorIndex = row?.index ?? 0;
+          if (direction === "previous" && row && offset - row.start > 12) anchorIndex += 1;
+        }
+      }
+      const target = direction === "previous"
+        ? timeline.findLast((entry, index) => entry.kind === "user" && index < anchorIndex)
+        : timeline.find((entry, index) => entry.kind === "user" && index > anchorIndex);
+      if (target) {
+        jumpToDialogue(target.id);
+        return;
+      }
+      anchorMessage = timeline[Math.min(anchorIndex, timeline.length - 1)]?.id;
+      if (!anchorMessage || !(direction === "previous" ? detail?.messagePage.hasMore : viewingHistoricalMessages)) {
+        showDialogueBoundary(direction);
+        return;
+      }
+    }
+
+    const request = new AbortController();
+    dialogueRequest.current = request;
+    setNavigatingDialogue(true);
+    try {
+      const target = await onNavigateUserDialogue(direction, anchorMessage, request.signal);
+      if (request.signal.aborted) return;
+      if (target) jumpToDialogue(target.messageId);
+      else if (direction !== "top") showDialogueBoundary(direction);
+    } catch (reason) {
+      if (!request.signal.aborted) setDialogueNotice({ text: formatErrorMessage(reason, "定位用户对话") });
+    } finally {
+      dialogueRequest.current = null;
+      if (!request.signal.aborted) setNavigatingDialogue(false);
+    }
   }
 
   async function addOpenedFile(path: string): Promise<void> {
@@ -3899,6 +4135,7 @@ function ChatPanel({
   }
 
   async function loadEarlierMessages(): Promise<void> {
+    dialogueAnchor.current = null;
     const element = timelineElement.current;
     const previousHeight = element?.scrollHeight ?? 0;
     const previousTop = element?.scrollTop ?? 0;
@@ -3920,6 +4157,8 @@ function ChatPanel({
   }
 
   async function returnToLatestMessages(): Promise<void> {
+    dialogueAnchor.current = null;
+    setDialogueNotice(null);
     setReturningLatest(true);
     setLoadEarlierError(null);
     try {
@@ -4181,6 +4420,19 @@ function ChatPanel({
   const activeModelText = activeRun?.model || model || "本机默认模型";
   const activeEffortText = activeRun?.effort ? effortLabels[activeRun.effort] : "默认思考强度";
   const fileContext = conversationId ? { conversationId, baseDirectory: workspace?.path } : undefined;
+  const showSideChat = !!conversationId && node.runtime === "codex";
+  const supportsSideChat = !!node.capabilities?.includes(CODEX_SIDE_CHAT_CAPABILITY);
+  const hasConversationTerminal = Boolean(conversationId && node.capabilities?.includes(TERMINAL_SESSION_CAPABILITY));
+  const terminalOpen = hasConversationTerminal && terminalSelection !== null;
+  const sideChatTitle = supportsSideChat ? "临时提问" : "临时提问需要升级节点 Agent 和 Codex CLI（0.152.0 或更高）";
+  function toggleSideChat(): void {
+    setFileHistoryOpen(false);
+    setSideChatOpen((current) => !current);
+  }
+  function toggleTerminal(): void {
+    if (!hasConversationTerminal) { openNodeTerminal(node!.id, workspace?.id); return; }
+    onToggleTerminal();
+  }
 
   return (
     <main className={`chat-pane ${isDraft ? "draft-state" : ""}`} aria-label={isDraft ? "新会话" : `对话：${conversation?.title ?? "正在加载"}`}>
@@ -4193,36 +4445,36 @@ function ChatPanel({
           <span className="chat-header-node"><RuntimeIcon runtime={node.runtime} />{node.name} · {runtimeLabel(node)}</span>
           {workspace && <span className="chat-header-workspace" title={`工作空间：${workspace.name}\n${workspace.path}`}><span aria-hidden="true">⌂</span>{workspace.name}</span>}
         </div>
+        {showSideChat && <button type="button" className="chat-header-action" disabled={!supportsSideChat}
+          title={sideChatTitle} aria-expanded={sideChatOpen} onClick={toggleSideChat}>临时提问</button>}
         <button
           type="button"
           className="chat-header-action"
-          disabled={node.status !== "online" || !node.capabilities?.includes("terminal_pty_v1")}
+          disabled={!terminalOpen && (node.status !== "online" || !node.capabilities?.includes("terminal_pty_v1"))}
+          aria-expanded={hasConversationTerminal ? terminalOpen : undefined}
           title={node.status !== "online" ? "节点离线" : !node.capabilities?.includes("terminal_pty_v1") ? "需升级 Agent 才能使用终端"
-            : workspace ? `在工作空间“${workspace.name}”中打开终端${node.capabilities?.includes("terminal_workspace_v1") ? "" : "（需升级 Agent，当前会在默认目录打开）"}` : "打开终端"}
-          onClick={() => openNodeTerminal(node.id, workspace?.id)}
+            : hasConversationTerminal ? "打开或收起当前对话的终端" : workspace ? `在工作空间“${workspace.name}”中打开终端${node.capabilities?.includes("terminal_workspace_v1") ? "" : "（需升级 Agent，当前会在默认目录打开）"}` : "打开终端"}
+          onClick={toggleTerminal}
         ><ToolIcon name="terminal" /><span>终端</span></button>
       </header>
-      <header className="mobile-chat-topbar">
-        <button type="button" onClick={() => { setFileHistoryOpen(false); onOpenNodes(); }} aria-label="打开节点列表"><NodesIcon /><span>节点</span></button>
-        <button type="button" onClick={() => { setFileHistoryOpen(false); onBack(); }} aria-label="打开历史会话"><HistoryIcon /><span>历史</span></button>
+      <header className={`mobile-chat-topbar${showSideChat ? " with-side-chat" : ""}${hasConversationTerminal ? " with-terminal" : ""}`}>
+        <button type="button" onClick={() => { setFileHistoryOpen(false); setSideChatOpen(false); onOpenNodes(); }} aria-label="打开节点列表"><NodesIcon /><span>节点</span></button>
+        <button type="button" onClick={() => { setFileHistoryOpen(false); setSideChatOpen(false); onBack(); }} aria-label="打开历史会话"><HistoryIcon /><span>历史</span></button>
         <div><strong>{conversation?.title ?? "新会话"}</strong><small>{node.name} · <RuntimeIcon runtime={node.runtime} />{runtimeLabel(node)}</small></div>
         <button type="button" onClick={() => { setFileHistoryOpen(false); onNew(); }} aria-label="新建会话" aria-keyshortcuts={newConversationShortcut}><span className="mobile-chat-new-mark">＋</span><span>新建</span></button>
+        {showSideChat && <button type="button" disabled={!supportsSideChat} className={sideChatOpen ? "active" : ""}
+          title={sideChatTitle} aria-label="临时提问" aria-expanded={sideChatOpen} onClick={toggleSideChat}><strong aria-hidden="true">?</strong><span>提问</span></button>}
+        {hasConversationTerminal && <button type="button" disabled={!terminalOpen && node.status !== "online"} className={terminalOpen ? "active" : ""}
+          aria-label="终端" aria-expanded={terminalOpen} onClick={toggleTerminal}><ToolIcon name="terminal" /><span>终端</span></button>}
         <button
           type="button"
           disabled={!conversationId}
           className={fileHistoryOpen ? "active" : ""}
           aria-label={`打开本会话文件，${openedFiles.length} 个历史文件`}
           aria-expanded={fileHistoryOpen}
-          onClick={() => setFileHistoryOpen((current) => !current)}
+          onClick={() => { setSideChatOpen(false); setFileHistoryOpen((current) => !current); }}
         ><FilesIcon /><span>文件</span>{openedFiles.length > 0 && <b>{openedFiles.length > 99 ? "99+" : openedFiles.length}</b>}</button>
       </header>
-      {conversationId && <button
-        className={`conversation-files-rail ${fileHistoryOpen ? "active" : ""}`}
-        type="button"
-        aria-label={`${fileHistoryOpen ? "折叠" : "展开"}本会话文件，${openedFiles.length} 个历史文件`}
-        aria-expanded={fileHistoryOpen}
-        onClick={() => setFileHistoryOpen((current) => !current)}
-      ><FilesIcon /><span>文件</span>{openedFiles.length > 0 && <b>{openedFiles.length > 99 ? "99+" : openedFiles.length}</b>}</button>}
       {fileHistoryOpen && fileContext && <>
         <button className="conversation-files-backdrop" type="button" aria-label="折叠文件侧边栏" onClick={() => setFileHistoryOpen(false)} />
         <ConversationFileHistoryPanel
@@ -4236,22 +4488,37 @@ function ChatPanel({
           onDelete={(file) => void removeOpenedFile(file)}
         />
       </>}
+      {showSideChat && supportsSideChat && <SideChatPanel conversationId={conversationId}
+        open={sideChatOpen} online={node.status === "online"} canInherit={!!conversation?.remoteThreadId && (detail?.runs.some((run) => run.status === "completed" && !!run.remoteTurnId) ?? false)}
+        activePrompt={activeRun?.prompt} onHide={() => setSideChatOpen(false)} makeId={newDraftRequestId}
+        renderAnswer={(text) => <MarkdownContent>{text}</MarkdownContent>} />}
+      {terminalOpen && terminalSelection && conversationId && conversation && <ConversationTerminal key={terminalSelection.key}
+        conversationId={conversationId} nodeId={node.id} nodeName={node.name} workspaceId={conversation.workspaceId}
+        sessionId={terminalSelection.sessionId} onHide={onToggleTerminal} onSession={(id) => onTerminalSession(terminalSelection.key, id)} />}
       <div className="timeline-shell">
         <div
           className="timeline"
+          role="region"
+          aria-label="对话消息"
           aria-live="polite"
+          aria-keyshortcuts=", ArrowUp ArrowDown ArrowLeft ArrowRight PageUp PageDown"
+          tabIndex={0}
           ref={timelineElement}
+          onWheel={() => { dialogueAnchor.current = null; }}
+          onTouchMove={() => { dialogueAnchor.current = null; }}
+          onPointerDown={() => { dialogueAnchor.current = null; }}
+          onKeyDown={handleTimelineKeyDown}
           onScroll={(event) => {
             if (programmaticTimelineScroll.current) return;
             const element = event.currentTarget;
             const awayFromBottom = isTimelineAwayFromBottom(element);
-            followStreamingOutput.current = !awayFromBottom;
+            followStreamingOutput.current = !dialogueAnchor.current && !awayFromBottom;
             setShowScrollToBottom(awayFromBottom);
           }}
         >
           {!isDraft && detail?.messagePage.hasMore && (
             <div className="message-page-control">
-              <button type="button" disabled={loadingEarlier} onClick={() => void loadEarlierMessages()}>
+              <button type="button" disabled={loadingEarlier || navigatingDialogue} onClick={() => void loadEarlierMessages()}>
                 {loadingEarlier ? "正在加载…" : "加载更早消息"}
               </button>
               {loadEarlierError && !viewingHistoricalMessages && <span>{loadEarlierError}</span>}
@@ -4269,12 +4536,12 @@ function ChatPanel({
               <span>{conversation?.status === "creating" ? "节点响应后会自动开始流式输出。" : "在下方输入第一个任务。"}</span>
             </div>
           )}
-          {timeline.length > 0 && <div className="virtual-timeline" style={{ height: `${timelineVirtualizer.getTotalSize()}px` }}>
+          {timeline.length > 0 && <div className="virtual-timeline" ref={timelineList} style={{ height: `${timelineVirtualizer.getTotalSize()}px` }}>
             {timelineVirtualizer.getVirtualItems().map((virtualRow) => {
               const entry = timeline[virtualRow.index];
               if (!entry) return null;
               return <div
-                className="virtual-timeline-row"
+                className={highlightedDialogue === entry.id ? "virtual-timeline-row user-dialogue-highlight" : "virtual-timeline-row"}
                 key={virtualRow.key}
                 data-index={virtualRow.index}
                 ref={timelineVirtualizer.measureElement}
@@ -4306,11 +4573,42 @@ function ChatPanel({
             </div>
           ))}
         </div>
+        {conversationId && <button
+          className={`conversation-files-rail ${fileHistoryOpen ? "active" : ""}`}
+          type="button"
+          aria-label={`${fileHistoryOpen ? "折叠" : "展开"}本会话文件，${openedFiles.length} 个历史文件`}
+          aria-expanded={fileHistoryOpen}
+          onClick={() => { setSideChatOpen(false); setFileHistoryOpen((current) => !current); }}
+        ><FilesIcon /><span>文件</span>{openedFiles.length > 0 && <b>{openedFiles.length > 99 ? "99+" : openedFiles.length}</b>}</button>}
+        <div className="chat-side-actions">
+          {!isDraft && (detail?.messagePage.hasMore || viewingHistoricalMessages || timeline.some((entry) => entry.kind === "user")) && <div className="user-dialogue-nav">
+            {dialogueNotice && <div className="user-dialogue-notice">
+              <span role="status">{dialogueNotice.text}</span>
+              {dialogueNotice.offerTop && <button type="button" onClick={() => void navigateDialogue("top")}>跳到顶部</button>}
+            </div>}
+            <div className="user-dialogue-buttons" role="group" aria-label="用户对话定位" onContextMenu={(event) => event.preventDefault()}
+              onPointerCancel={(event) => releaseDialogueArrow(event.pointerId)}
+              onLostPointerCapture={(event) => releaseDialogueArrow(event.pointerId)}>
+              <button type="button" aria-label="上一条用户对话" aria-keyshortcuts="ArrowLeft" title="上一条用户对话（←），长按向上滚动"
+                disabled={navigatingDialogue || loadingEarlier || returningLatest} onPointerDown={(event) => pressDialogueArrow(event, "previous")}
+                onPointerUp={(event) => finishDialogueArrowPress(event, "previous")}
+                onClick={(event) => { if (event.detail === 0) void navigateDialogue("previous"); }}>
+                <span aria-hidden="true">↑</span>
+              </button>
+              <button type="button" aria-label="下一条用户对话" aria-keyshortcuts="ArrowRight" title="下一条用户对话（→），长按向下滚动"
+                disabled={navigatingDialogue || loadingEarlier || returningLatest} onPointerDown={(event) => pressDialogueArrow(event, "next")}
+                onPointerUp={(event) => finishDialogueArrowPress(event, "next")}
+                onClick={(event) => { if (event.detail === 0) void navigateDialogue("next"); }}>
+                <span aria-hidden="true">↓</span>
+              </button>
+            </div>
+          </div>}
+        </div>
         {viewingHistoricalMessages ? (
           <button
             className="return-to-latest"
             type="button"
-            disabled={returningLatest}
+            disabled={returningLatest || navigatingDialogue}
             title={`历史消息分批加载，当前浏览器最多保留 ${messageHistoryCacheLimit} 条`}
             onClick={() => void returnToLatestMessages()}
           >
@@ -4367,7 +4665,11 @@ function ChatPanel({
           onChange={(event) => updatePrompt(event.target.value)}
           onCompositionStart={() => { promptComposing.current = true; }}
           onCompositionEnd={() => { promptComposing.current = false; }}
+          onKeyUp={(event) => { if (event.code === "Comma") commaFocusedComposer.current = false; }}
+          onBlur={() => { commaFocusedComposer.current = false; }}
           placeholder={compactionActive ? "正在压缩上下文…" : activeRun ? "向正在执行的任务追加指令…" : `描述你希望 ${runtimeLabel(node)} 完成的任务…`}
+          title="Esc 返回消息区，逗号键回到输入框"
+          aria-keyshortcuts="Escape"
           rows={2}
           disabled={!canCompose}
           onPaste={(event) => {
@@ -4375,13 +4677,21 @@ function ChatPanel({
             if (images.length > 0) addFiles(images);
           }}
           onKeyDown={(event) => {
+            if (event.code === "Comma" && event.repeat && commaFocusedComposer.current) {
+              event.preventDefault();
+              return;
+            }
             if (promptComposing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
               event.stopPropagation();
               return;
             }
-            if (event.key === "Enter" && !event.shiftKey) {
+            if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+            if (event.key === "Escape" && composerFocusAllowed && !fileHistoryOpen) {
               event.preventDefault();
-              event.currentTarget.form?.requestSubmit();
+              timelineElement.current?.focus({ preventScroll: true });
+            } else if (event.key === "Enter") {
+              event.preventDefault();
+              if (!event.repeat) event.currentTarget.form?.requestSubmit();
             }
           }}
         />
@@ -4539,6 +4849,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
   const [overlay, setOverlay] = useState<"settings" | "switcher" | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(() => sessionStoredValue(selectedNodeStorageKey));
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(() => sessionStoredValue(selectedConversationStorageKey));
+  const [openTerminals, setOpenTerminals] = useState<Record<string, ConversationTerminalSelection>>({});
   const [draftRequestId, setDraftRequestId] = useState(() => sessionStoredValue(draftRequestStorageKey) ?? newDraftRequestId());
   const composerFocusRequested = useRef(false);
   const [nodesCollapsed, setNodesCollapsed] = useState(() => storedBoolean(nodesCollapsedStorageKey));
@@ -4883,6 +5194,22 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
     clearBackgroundIssue("detail");
   }, [clearBackgroundIssue, commitViewingHistoricalMessages]);
 
+  const navigateUserDialogue = useCallback(async (
+    direction: UserDialogueDirection, anchorMessage: string | undefined, signal: AbortSignal,
+  ) => {
+    const requestedConversationId = selectedConversationIdRef.current;
+    if (!requestedConversationId) return null;
+    const target = await getUserDialogue(requestedConversationId, direction, anchorMessage, signal);
+    if (!target || signal.aborted || selectedConversationIdRef.current !== requestedConversationId) return null;
+    if (target.detail.conversation.nodeId !== selectedNodeIdRef.current) {
+      throw new Error("会话所属节点已变化，请重新选择节点");
+    }
+    commitViewingHistoricalMessages(true);
+    setDetail(target.detail);
+    clearBackgroundIssue("detail");
+    return { messageId: target.messageId };
+  }, [clearBackgroundIssue, commitViewingHistoricalMessages]);
+
   const returnToLatestMessages = useCallback(async () => {
     const requestedConversationId = selectedConversationIdRef.current;
     if (!requestedConversationId) return;
@@ -5160,10 +5487,17 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
     };
     source.addEventListener("ready", () => {
       setStreamConnected(true);
+      window.dispatchEvent(new CustomEvent("controller-center:side-chat"));
       if (hasBeenReady) schedule("all", refreshAll, 100);
       hasBeenReady = true;
     });
     source.onerror = () => setStreamConnected(false);
+    source.addEventListener("side-chat", (event) => {
+      try {
+        const detail: unknown = JSON.parse((event as MessageEvent<string>).data);
+        window.dispatchEvent(new CustomEvent("controller-center:side-chat", { detail }));
+      } catch { /* An invalid transient event does not affect the main stream. */ }
+    });
     source.addEventListener("update", (event) => {
       const message = event as MessageEvent<string>;
       try {
@@ -5314,6 +5648,35 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
     void refreshDetail();
   }, [commitSelectedConversation, commitSelectedNode, refreshDetail]);
 
+  const openTerminalFromNode = useCallback(async (nodeId: string, session: TerminalSessionView) => {
+    if (!session.conversationId || session.conversationTitle === null) { openNodeTerminal(nodeId, session.workspaceId, session.id); return; }
+    const { conversation } = await getConversation(session.conversationId, { messageLimit: 1 });
+    if (conversation.nodeId !== nodeId) throw new Error("终端关联的对话已换节点");
+    if (selectedConversationIdRef.current !== conversation.id) selectConversation(conversation);
+    else { setPrimaryView("workspace"); setMobilePane("chat"); setOverlay(null); }
+    composerFocusRequested.current = false;
+    setOpenTerminals((current) => ({ ...current, [conversation.id]: { sessionId: session.id, key: newDraftRequestId() } }));
+  }, [selectConversation]);
+
+  function toggleConversationTerminal(): void {
+    if (!selectedConversationId) return;
+    const conversationId = selectedConversationId;
+    const key = newDraftRequestId();
+    setOpenTerminals((current) => {
+      if (!current[conversationId]) return { ...current, [conversationId]: { sessionId: null, key } };
+      const next = { ...current }; delete next[conversationId]; return next;
+    });
+  }
+
+  function rememberTerminalSession(key: string, sessionId: string): void {
+    if (!selectedConversationId) return;
+    const conversationId = selectedConversationId;
+    setOpenTerminals((current) => {
+      const selection = current[conversationId];
+      return selection?.key === key && selection.sessionId !== sessionId ? { ...current, [conversationId]: { key, sessionId } } : current;
+    });
+  }
+
   useEffect(() => {
     // Loading a conversation can take long enough for the user to focus another control.
     const cancelComposerFocus = () => { composerFocusRequested.current = false; };
@@ -5449,6 +5812,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
           onOpenTasks={() => { setOverlay(null); setPrimaryView("tasks"); }}
           onOpenSettings={() => setOverlay("settings")}
           toolWorkspace={toolWorkspace}
+          onOpenTerminal={openTerminalFromNode}
           onCloseMobile={() => setMobilePane("chat")}
           quotaAlerts={quotaAlerts}
           reconnects={reconnects}
@@ -5521,6 +5885,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
           onRefresh={refreshAll}
           onLoadEarlier={loadEarlierMessages}
           onReturnLatest={returnToLatestMessages}
+          onNavigateUserDialogue={navigateUserDialogue}
           viewingHistoricalMessages={viewingHistoricalMessages}
           onBack={() => setMobilePane("conversations")}
           onNew={openNewConversation}
@@ -5531,6 +5896,9 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
           composerFocusRequested={composerFocusRequested}
           composerFocusAllowed={overlay === null && (mobilePane === "chat" || window.innerWidth > mobileLayoutMaxWidth)}
           onConversationStarted={conversationStarted}
+          terminalSelection={selectedConversationId && (window.innerWidth > mobileLayoutMaxWidth || mobilePane === "chat") ? openTerminals[selectedConversationId] ?? null : null}
+          onToggleTerminal={toggleConversationTerminal}
+          onTerminalSession={rememberTerminalSession}
           settings={settings}
         />}
       </div>

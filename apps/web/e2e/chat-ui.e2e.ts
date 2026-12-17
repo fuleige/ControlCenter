@@ -1,6 +1,6 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
-import type { AgentMaintenanceJob } from "@controller-center/protocol";
+import { CODEX_SIDE_CHAT_CAPABILITY, type AgentMaintenanceJob, type SideChatView } from "@controller-center/protocol";
 
 const webVersion = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
 const now = "2026-09-10T00:00:00.000Z";
@@ -509,6 +509,9 @@ async function mockUiStream(page: Page) {
       emitUiUpdate: (event: unknown) => {
         for (const stream of streams) stream.dispatchEvent(new MessageEvent("update", { data: JSON.stringify(event) }));
       },
+      emitSideChatUpdate: (event: unknown) => {
+        for (const stream of streams) stream.dispatchEvent(new MessageEvent("side-chat", { data: JSON.stringify(event) }));
+      },
     });
   });
   let revision = 1;
@@ -518,6 +521,230 @@ async function mockUiStream(page: Page) {
     }, { type, revision: revision++, resourceId, conversationId });
   };
 }
+
+test("临时提问可以多开、跨设备续问并独立关闭", async ({ page, browser }) => {
+  const chats = new Map<string, SideChatView>();
+  const writes: string[] = [];
+  const firstExpiry = Date.now() + 20 * 60_000;
+  let revision = 0;
+  let acceptFirstQuestion: () => void = () => {};
+  const firstAccepted = new Promise<void>((resolve) => { acceptFirstQuestion = resolve; });
+
+  async function mockDevice(device: Page) {
+    await mockControlCenter(device);
+    await mockUiStream(device);
+    await device.route("**/api/nodes", (route) => route.fulfill({ json: { data: [{ ...node, capabilities: [CODEX_SIDE_CHAT_CAPABILITY] }] } }));
+    await device.route(`**/api/conversations/${conversation.id}/side-chats**`, async (route) => {
+      const url = new URL(route.request().url());
+      expect(url.searchParams.has("browserId")).toBe(false);
+      const [, suffix] = url.pathname.split("/side-chats");
+      const [, chatId, action] = (suffix ?? "").split("/");
+      if (route.request().method() === "POST" && action === "turns") {
+        const { prompt, turnId, create } = route.request().postDataJSON();
+        writes.push(prompt);
+        if (writes.length === 1) await firstAccepted;
+        const existing = chats.get(chatId);
+        expect(create).toBe(!existing);
+        const chat: SideChatView = existing ?? { id: chatId, inherited: true, error: null, turns: [] };
+        chat.expiresAt = firstExpiry + (writes.length - 1) * 60_000;
+        chat.turns.push({ id: turnId, prompt, status: "running", replies: [], truncated: false, submittedAt: Date.now() - 4_000 });
+        chats.set(chatId, chat);
+        revision++;
+      } else if (route.request().method() === "DELETE") {
+        chats.delete(chatId);
+        revision++;
+        await route.fulfill({ status: 204 });
+        return;
+      }
+      await route.fulfill({ json: { instanceId: "test", revision, chats: [...chats.values()] } });
+    });
+    await device.route(`**/api/conversations/${conversation.id}/runs`, () => { throw new Error("临时提问进入了主会话"); });
+    await device.route(`**/api/runs/${run.id}/steer`, () => { throw new Error("临时提问进入了正在运行的主任务"); });
+  }
+
+  const notify = (device: Page) => device.evaluate((conversationId) => {
+    (window as Window & { emitSideChatUpdate: (event: unknown) => void }).emitSideChatUpdate({ conversationId });
+  }, conversation.id);
+
+  await mockDevice(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "临时提问", exact: true }).click();
+  const panel = page.getByRole("complementary", { name: "临时提问" });
+  const composer = panel.getByRole("textbox", { name: "临时提问内容" });
+  const expiry = panel.locator("header time");
+  await composer.fill("为什么选这个方案？");
+  await expect(expiry).toHaveCount(0);
+  await expect(panel.locator(".side-chat-composer-actions").getByText("模型和思考强度沿用主会话")).toBeVisible();
+  await composer.dispatchEvent("compositionstart");
+  expect(await composer.evaluate((element) => element.dispatchEvent(new KeyboardEvent("keydown", {
+    key: "Enter", bubbles: true, cancelable: true,
+  })))).toBe(true);
+  await composer.dispatchEvent("compositionend");
+  for (const properties of [{ isComposing: true }, { keyCode: 229 }]) {
+    expect(await composer.evaluate((element, properties) => element.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Enter", bubbles: true, cancelable: true, ...properties,
+    })), properties)).toBe(true);
+  }
+  await composer.press("Shift+Enter");
+  await expect(composer).toHaveValue("为什么选这个方案？\n");
+  expect(writes).toHaveLength(0);
+  await composer.press("Enter");
+  try { await expect(panel.getByText("正在发送临时提问")).toBeVisible(); }
+  finally { acceptFirstQuestion(); }
+  await expect(panel.getByText("正在分析问题")).toBeVisible();
+  await expect(expiry).toHaveText(/有效至 \d{2}:\d{2}/);
+  await expect(expiry).toHaveAttribute("datetime", new Date(firstExpiry).toISOString());
+  const first = [...chats.values()][0].turns[0];
+  first.progress = "working";
+  revision++;
+  await notify(page);
+  await expect(panel.getByText("正在调用只读工具")).toBeVisible();
+  await expect(panel.getByText(/已等待 \d+ 秒/)).toBeVisible();
+  await panel.getByRole("button", { name: "新提问" }).click();
+  await panel.getByRole("textbox", { name: "临时提问内容" }).fill("能举一个例子吗？");
+  await panel.getByRole("button", { name: "发送", exact: true }).click();
+  await expect.poll(() => writes).toEqual(["为什么选这个方案？", "能举一个例子吗？"]);
+  await expect(expiry).toHaveAttribute("datetime", new Date(firstExpiry + 60_000).toISOString());
+  await panel.getByRole("button", { name: "收起" }).click();
+  await expect(panel).toHaveCount(0);
+
+  first.replies = [{ id: "answer", text: "为了减少主任务的耦合。" }];
+  first.status = "completed";
+  revision++;
+  await page.getByRole("button", { name: "临时提问", exact: true }).click();
+  await panel.getByRole("button", { name: "为什么选这个方案？", exact: true }).click();
+  await expect(expiry).toHaveAttribute("datetime", new Date(firstExpiry).toISOString());
+  await expect(panel.getByText("为了减少主任务的耦合。")).toBeVisible();
+  await panel.getByRole("button", { name: "关闭小窗 2" }).click();
+  await expect(panel.getByRole("button", { name: "能举一个例子吗？", exact: true })).toHaveCount(0);
+  await expect(panel.getByText("为了减少主任务的耦合。")).toBeVisible();
+
+  const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: "zh-CN" });
+  try {
+    const phonePage = await phone.newPage();
+    await mockDevice(phonePage);
+    await phonePage.goto("/");
+    await phonePage.bringToFront();
+    await phonePage.getByRole("button", { name: "临时提问", exact: true }).click();
+    const phonePanel = phonePage.getByRole("complementary", { name: "临时提问" });
+    await expect(phonePanel.getByText("为了减少主任务的耦合。")).toBeVisible();
+    await phonePanel.getByRole("textbox", { name: "临时提问内容" }).fill("这个方案有什么限制？");
+    await phonePanel.getByRole("button", { name: "发送", exact: true }).click();
+    await expect(phonePanel.getByText("这个方案有什么限制？")).toBeVisible();
+    await page.bringToFront();
+    await notify(page);
+    await expect(panel.getByText("这个方案有什么限制？")).toBeVisible();
+    await expect(expiry).toHaveAttribute("datetime", new Date(firstExpiry + 2 * 60_000).toISOString());
+  } finally { await phone.close(); }
+  await expect(page.getByText("正在处理文件", { exact: true })).toBeVisible();
+});
+
+test("临时提问窗口可以拖动和缩放并给等宽的侧边按钮留出空间", async ({ page }, testInfo) => {
+  await mockControlCenter(page);
+  await mockUiStream(page);
+  await page.route("**/api/nodes", (route) => route.fulfill({
+    json: { data: [{ ...node, capabilities: [CODEX_SIDE_CHAT_CAPABILITY] }] },
+  }));
+  await page.route(`**/api/conversations/${conversation.id}/side-chats**`, (route) => route.fulfill({
+    json: { instanceId: "test", revision: 0, chats: [] },
+  }));
+  await page.goto("/");
+  const previous = page.getByRole("button", { name: "上一条用户对话" });
+  const rail = page.getByRole("group", { name: "用户对话定位" });
+  if (testInfo.project.name === "desktop") {
+    const files = page.getByRole("button", { name: "展开本会话文件，0 个历史文件" });
+    await expect(files).toBeVisible();
+    const fileBox = (await files.boundingBox())!;
+    const railBox = (await rail.boundingBox())!;
+    const timelineBox = (await page.locator(".timeline-shell").boundingBox())!;
+    expect(fileBox.width).toBe(railBox.width);
+    expect(Math.abs(fileBox.y + fileBox.height / 2 - timelineBox.y - timelineBox.height / 2)).toBeLessThan(2);
+    expect(railBox.y).toBeGreaterThan(fileBox.y + fileBox.height);
+  }
+
+  const open = page.getByRole("button", { name: "临时提问", exact: true });
+  await open.click();
+  const panel = page.getByRole("complementary", { name: "临时提问" });
+  const heading = panel.getByRole("heading", { name: "临时提问" });
+  const area = page.locator(".side-chat-area");
+  await expect(panel.getByRole("textbox", { name: "临时提问内容" })).toBeVisible();
+  const viewport = page.viewportSize()!;
+  const initial = (await panel.boundingBox())!;
+  expect(initial.x + initial.width).toBeLessThan((await rail.boundingBox())!.x);
+
+  const touch = testInfo.project.use.hasTouch ? await page.context().newCDPSession(page) : null;
+  async function dragTo(x: number, y: number, handle: Locator = heading) {
+    const box = (await handle.boundingBox())!;
+    const start = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    if (touch) {
+      await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [start] });
+      await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y }] });
+      await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    } else {
+      await page.mouse.move(start.x, start.y);
+      await page.mouse.down();
+      await page.mouse.move(x, y, { steps: 5 });
+      await page.mouse.up();
+    }
+  }
+
+  const titleBox = (await heading.boundingBox())!;
+  await dragTo(Math.max(2, titleBox.x - 120), titleBox.y + 160);
+  await expect.poll(async () => (await panel.boundingBox())!.x).toBeLessThan(initial.x - 8);
+  await expect.poll(async () => (await panel.boundingBox())!.y).toBeGreaterThan(initial.y + 24);
+  await dragTo(viewport.width - 2, viewport.height - 2);
+  const bounds = (await area.boundingBox())!;
+  await expect.poll(async () => {
+    const box = (await panel.boundingBox())!;
+    return Math.abs(box.y + box.height - bounds.y - bounds.height);
+  }).toBeLessThan(2);
+  expect((await panel.boundingBox())!.x + initial.width).toBeLessThan((await rail.boundingBox())!.x);
+  if (testInfo.project.use.hasTouch) await previous.tap();
+  else await previous.click();
+  await expect(page.locator(".user-dialogue-highlight")).toBeVisible();
+
+  const bottom = (await panel.boundingBox())!.y;
+  await panel.getByRole("button", { name: "收起" }).click();
+  await expect(panel).toBeHidden();
+  await open.click();
+  await expect.poll(async () => (await panel.boundingBox())!.y).toBe(bottom);
+  await heading.press("ArrowUp");
+  await expect.poll(async () => (await panel.boundingBox())!.y).toBeLessThan(bottom - 20);
+
+  const isDesktop = testInfo.project.name === "desktop";
+  const beforeResize = (await panel.boundingBox())!;
+  await dragTo(2, beforeResize.y + beforeResize.height / 2, panel.locator('[data-resize-edge="right"]'));
+  await expect.poll(async () => (await panel.boundingBox())!.width).toBe(isDesktop ? 310 : 232);
+  await dragTo(beforeResize.x + 70, 2, panel.locator('[data-resize-edge="bottom"]'));
+  await expect.poll(async () => (await panel.boundingBox())!.height).toBe(isDesktop ? 280 : 248);
+  const minimum = (await panel.boundingBox())!;
+  expect(minimum.x).toBe(beforeResize.x);
+  expect(minimum.y).toBe(beforeResize.y);
+
+  await dragTo(2, minimum.y + minimum.height / 2, panel.locator('[data-resize-edge="left"]'));
+  await expect.poll(async () => (await panel.boundingBox())!.width).toBeGreaterThan(minimum.width + 8);
+  await dragTo(minimum.x + 70, 2, panel.locator('[data-resize-edge="top"]'));
+  await expect.poll(async () => (await panel.boundingBox())!.height).toBeGreaterThan(minimum.height + 24);
+  const expanded = (await panel.boundingBox())!;
+  expect(expanded.x + expanded.width).toBeCloseTo(minimum.x + minimum.width, 0);
+  expect(expanded.y + expanded.height).toBeCloseTo(minimum.y + minimum.height, 0);
+
+  await dragTo(viewport.width - 2, viewport.height - 2, panel.getByRole("button", { name: "调整临时提问窗口大小" }));
+  await expect.poll(async () => (await panel.boundingBox())!.width).toBeCloseTo(Math.min(760, bounds.width), 0);
+  await expect.poll(async () => (await panel.boundingBox())!.height).toBeCloseTo(Math.min(760, bounds.height), 0);
+  const maximum = (await panel.boundingBox())!;
+  expect(maximum.x + maximum.width).toBeLessThan((await rail.boundingBox())!.x);
+  await panel.getByRole("button", { name: "收起" }).click();
+  await open.click();
+  expect((await panel.boundingBox())!.width).toBe(maximum.width);
+
+  await page.setViewportSize({ width: isDesktop ? viewport.width - 210 : viewport.width, height: viewport.height - 90 });
+  const resized = (await panel.boundingBox())!;
+  const resizedArea = (await area.boundingBox())!;
+  expect(resized.y + resized.height).toBeLessThanOrEqual(resizedArea.y + resizedArea.height + 1);
+  expect(resized.x + resized.width).toBeLessThan((await rail.boundingBox())!.x);
+  await touch?.detach();
+});
 
 test("节点维护入口固定在节点列表顶部并支持批量更新", async ({ page }) => {
   await mockControlCenter(page, { unopenedNode: true });
@@ -596,9 +823,9 @@ test("节点未读徽标在展开和收起侧边栏时都可见", async ({ page 
   await expect(badge).toBeVisible();
   await expect(badge).toHaveText("9+");
   await expect(badge).toHaveAttribute("aria-label", "12 个未读会话");
-  await expect(page.getByRole("button", { name: "新开终端", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "终端操作", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "节点文件", exact: true })).toBeVisible();
-  const terminalButton = page.getByRole("button", { name: "新开终端", exact: true });
+  const terminalButton = page.getByRole("button", { name: "终端操作", exact: true });
   const filesButton = page.getByRole("button", { name: "节点文件", exact: true });
   await expect(terminalButton).toBeEnabled(); await expect(filesButton).toBeEnabled();
   const terminalBounds = await terminalButton.boundingBox(); const filesBounds = await filesButton.boundingBox();
@@ -607,11 +834,11 @@ test("节点未读徽标在展开和收起侧边栏时都可见", async ({ page 
   await page.screenshot({ path: "test-results/node-tool-buttons.png" });
   await page.getByRole("button", { name: "折叠节点栏" }).click();
   await expect(badge).toBeVisible();
-  await expect(page.getByRole("button", { name: "新开终端", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "终端操作", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "节点文件", exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "展开节点栏" }).click();
   await expect(badge).toBeVisible();
-  await expect(page.getByRole("button", { name: "新开终端", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "终端操作", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "节点文件", exact: true })).toBeVisible();
   unreadCount = 0;
   await emitUpdate("notification.updated", "all", null);
@@ -1557,8 +1784,8 @@ test("长对话可以滚动并正确渲染代码、公式和移动布局", async
     const headerBox = await chatHeader.boundingBox();
     expect(headerBox?.height).toBeLessThanOrEqual(56);
   } else {
-    await expect(chatHeader.locator(".chat-header-action")).toBeHidden();
-    await expect(page.locator(".mobile-chat-topbar strong")).toHaveText(conversation.title);
+    await expect(chatHeader.locator(".chat-header-action:visible")).toHaveCount(0);
+    await expect(page.locator(".mobile-chat-topbar > div > strong")).toHaveText(conversation.title);
   }
   await expect(page.locator(".markdown-content").last()).toBeVisible();
   await expect.poll(() => page.locator(".virtual-timeline-row").count()).toBeLessThan(30);
@@ -1819,6 +2046,160 @@ test("历史消息使用有界阅读模式并可返回最新消息", async ({ pa
 
   await expect(returnLatest).toBeHidden();
   await expect.poll(() => timeline.evaluate((element) => element.scrollHeight - element.scrollTop - element.clientHeight)).toBeLessThanOrEqual(2);
+});
+
+test("上下定位用户对话会跨历史分页并短暂标记，最早一条可选择跳到顶部", async ({ page }, testInfo) => {
+  await mockControlCenter(page, { idleConversation: true });
+  const userPositions = new Set([25, 100, 104, 110, 116, 150]);
+  const messages = longConversationHistory.map((message, index) => ({
+    ...message,
+    role: userPositions.has(index) ? "user" : "assistant",
+    content: userPositions.has(index) ? `用户对话 ${index + 1}：记录已整理。` : `助手记录 ${index + 1}`,
+  }));
+  const detail = (start: number, end = start + 60) => ({
+    conversation,
+    runs: [],
+    approvals: [],
+    attachments: [],
+    messages: messages.slice(start, end),
+    messagePage: { hasMore: start > 0, before: start > 0 ? messages[start].id : null },
+  });
+  const lookups: Array<{ direction: string | null; anchor: string | null }> = [];
+  await page.route(`**/api/conversations/${conversation.id}?*`, (route) => route.fulfill({ json: detail(100) }));
+  await page.route(`**/api/conversations/${conversation.id}/user-dialogue?*`, (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const direction = params.get("direction");
+    const anchor = params.get("anchorMessage");
+    lookups.push({ direction, anchor });
+    if (direction === "top") return route.fulfill({ json: { target: { messageId: null, detail: detail(0) } } });
+    const anchorIndex = messages.findIndex((item) => item.id === anchor);
+    const targetIndex = direction === "previous"
+      ? messages.findLastIndex((item, index) => item.role === "user" && index < anchorIndex)
+      : messages.findIndex((item, index) => item.role === "user" && index > anchorIndex);
+    const target = targetIndex < 0 ? null : { messageId: messages[targetIndex].id, detail: detail(Math.max(0, targetIndex - 12)) };
+    return route.fulfill({ json: { target } });
+  });
+  await page.goto("/");
+
+  const timeline = page.locator(".timeline");
+  const previous = page.getByRole("button", { name: "上一条用户对话", exact: true });
+  const next = page.getByRole("button", { name: "下一条用户对话", exact: true });
+  const rail = page.getByRole("group", { name: "用户对话定位" });
+  const highlighted = timeline.locator(".user-dialogue-highlight .timeline-user");
+  const top = page.getByRole("button", { name: "跳到顶部", exact: true });
+  await expect(rail.getByRole("button")).toHaveCount(2);
+  await expect(previous).toHaveText("↑");
+  await expect(next).toHaveText("↓");
+  const [previousBox, nextBox, railBox] = await Promise.all([
+    previous.boundingBox(), next.boundingBox(), rail.boundingBox(),
+  ]);
+  expect(railBox!.width).toBe(30);
+  if (testInfo.project.name === "desktop") {
+    expect(previousBox!.height).toBeLessThanOrEqual(36);
+    const viewportBox = (await timeline.boundingBox())!;
+    expect(railBox!.y).toBeGreaterThan(viewportBox.y + viewportBox.height / 2);
+  } else {
+    expect(previousBox!.height).toBeGreaterThanOrEqual(44);
+  }
+  expect(previousBox!.x).toBe(nextBox!.x);
+  expect(previousBox!.width).toBe(nextBox!.width);
+  expect(nextBox!.y).toBeGreaterThanOrEqual(previousBox!.y + previousBox!.height);
+  const scrollTop = () => timeline.evaluate((element) => element.scrollTop);
+  const distanceToBottom = () => timeline.evaluate((element) => element.scrollHeight - element.scrollTop - element.clientHeight);
+  const press = (button: Locator) => testInfo.project.use.hasTouch ? button.tap() : button.click();
+  await expect.poll(distanceToBottom).toBeLessThanOrEqual(2);
+  const latestTop = await scrollTop();
+
+  await timeline.press("ArrowUp");
+  await expect.poll(distanceToBottom).toBeGreaterThan(30);
+  await timeline.press("ArrowDown");
+  await expect.poll(distanceToBottom).toBeLessThanOrEqual(2);
+
+  const composer = page.locator(".composer textarea");
+  await composer.press("PageUp");
+  await expect.poll(scrollTop).toBeLessThan(latestTop - 100);
+  await composer.press("PageDown");
+  await expect.poll(distanceToBottom).toBeLessThanOrEqual(2);
+
+  const touch = testInfo.project.use.hasTouch ? await page.context().newCDPSession(page) : null;
+  async function holdArrow(button: Locator, sign: -1 | 1): Promise<void> {
+    const box = (await button.boundingBox())!;
+    const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    const start = await scrollTop();
+    if (touch) await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+    else { await page.mouse.move(point.x, point.y); await page.mouse.down(); }
+    const release = await timeline.evaluateHandle((element) => ({
+      observation: new Promise<number>((resolve) => {
+        document.addEventListener("pointerup", () => {
+          const scrollBy = element.scrollBy;
+          let commands = 0;
+          element.scrollBy = (...args) => { commands++; Reflect.apply(scrollBy, element, args); };
+          window.setTimeout(() => {
+            element.scrollBy = scrollBy;
+            resolve(commands);
+          }, 400);
+        }, { once: true });
+      }),
+    }));
+    try {
+      await expect.poll(async () => sign * ((await scrollTop()) - start)).toBeGreaterThan(120);
+      const during = await scrollTop();
+      await expect.poll(async () => sign * ((await scrollTop()) - during)).toBeGreaterThan(50);
+    } finally {
+      if (touch) await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      else await page.mouse.up();
+    }
+    // Virtual rows can adjust the offset as they finish measuring. The button must stop issuing scrolls on release.
+    const commands = await release.evaluate((value) => value.observation);
+    await release.dispose();
+    expect(commands).toBe(0);
+    await expect(highlighted).toHaveCount(0);
+  }
+
+  await holdArrow(previous, -1);
+  await timeline.evaluate((element) => { element.scrollTop = (element.scrollHeight - element.clientHeight) / 2; });
+  await expect.poll(distanceToBottom).toBeGreaterThan(1000);
+  await holdArrow(next, 1);
+  await timeline.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+  await expect.poll(distanceToBottom).toBeLessThanOrEqual(2);
+  await expect(highlighted).toHaveCount(0);
+  expect(lookups).toHaveLength(0);
+
+  await timeline.press("ArrowLeft");
+  await expect(highlighted).toHaveText("用户对话 151：记录已整理。");
+  await press(previous);
+  await expect(highlighted).toHaveText("用户对话 117：记录已整理。");
+  await expect(highlighted).toBeInViewport();
+  const [messageBox, timelineBox] = await Promise.all([highlighted.boundingBox(), timeline.boundingBox()]);
+  expect(messageBox!.y - timelineBox!.y).toBeGreaterThan(24);
+  expect(messageBox!.y - timelineBox!.y).toBeLessThan(timelineBox!.height / 2);
+  await timeline.press("ArrowRight");
+  await expect(highlighted).toHaveText("用户对话 151：记录已整理。");
+
+  await timeline.evaluate((element) => {
+    element.dispatchEvent(new WheelEvent("wheel", { bubbles: true }));
+    element.scrollTop = 0;
+  });
+  await expect(timeline.getByText("用户对话 101：记录已整理。", { exact: true })).toBeInViewport();
+  await press(previous);
+  await expect(highlighted).toHaveText("用户对话 26：记录已整理。");
+  expect(lookups).toContainEqual({ direction: "previous", anchor: "history-message-100" });
+  await press(next);
+  await expect(highlighted).toHaveText("用户对话 101：记录已整理。");
+  expect(lookups).toContainEqual({ direction: "next", anchor: "history-message-25" });
+  await press(previous);
+  await expect(highlighted).toHaveText("用户对话 26：记录已整理。");
+  await press(previous);
+  await expect(top).toBeVisible();
+  await expect.poll(() => timeline.evaluate((element) => element.scrollTop)).toBeGreaterThan(100);
+  await expect(highlighted).toHaveCount(0);
+  await expect(top).toBeHidden({ timeout: 8_000 });
+
+  await press(previous);
+  await top.click();
+  await expect(timeline.getByText("助手记录 1", { exact: true })).toBeInViewport();
+  await expect.poll(() => timeline.evaluate((element) => element.scrollTop)).toBeLessThanOrEqual(2);
+  expect(lookups).toContainEqual({ direction: "top", anchor: null });
 });
 
 test("后台运行会话的延迟刷新不会抢回当前会话", async ({ page }, testInfo) => {
@@ -2328,7 +2709,7 @@ test("加载和切换会话时保留各自未发送的输入草稿", async ({ pa
   await expect(composer).toBeFocused();
 });
 
-test("输入法选词回车不发送且普通回车发送完整中文消息", async ({ page }) => {
+test("逗号和 Esc 在消息区与输入框间切换，只有新一次回车发送", async ({ page }) => {
   const submissions: Array<{ prompt: string }> = [];
   await mockControlCenter(page, { idleConversation: true });
   await page.route(`**/api/conversations/${conversation.id}/runs`, async (route) => {
@@ -2338,8 +2719,17 @@ test("输入法选词回车不发送且普通回车发送完整中文消息", as
 
   await page.goto("/");
   const composer = page.locator(".composer textarea");
+  const timeline = page.getByRole("region", { name: "对话消息", exact: true });
+  await expect(composer).toBeEnabled();
+  await page.evaluate(() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); });
+  expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+  await page.keyboard.press(",");
+  await expect(composer).toBeFocused();
+  await expect(composer).toHaveValue("");
   await composer.fill("输入法选词中的任务");
   await composer.dispatchEvent("compositionstart");
+  await composer.press("Escape");
+  await expect(composer).toBeFocused();
   expect(await composer.evaluate((element) => element.dispatchEvent(new KeyboardEvent("keydown", {
     key: "Enter", bubbles: true, cancelable: true,
   })))).toBe(true);
@@ -2351,6 +2741,31 @@ test("输入法选词回车不发送且普通回车发送完整中文消息", as
   }
   await composer.press("Shift+Enter");
   await expect(composer).toHaveValue("输入法选词中的任务\n");
+
+  const readingPosition = await timeline.evaluate((element) => element.scrollTop);
+  await composer.press("Escape");
+  await expect(timeline).toBeFocused();
+  await expect(timeline).toHaveCSS("outline-style", "none");
+  expect(await timeline.evaluate((element) => element.scrollTop)).toBe(readingPosition);
+  await timeline.press("Enter");
+  await expect(timeline).toBeFocused();
+  await timeline.dispatchEvent("keydown", { key: "，", code: "Comma", keyCode: 229, isComposing: true });
+  await expect(timeline).toBeFocused();
+  await timeline.dispatchEvent("keydown", { key: "，", code: "Comma", keyCode: 229 });
+  await expect(composer).toBeFocused();
+  await composer.dispatchEvent("keyup", { key: "，", code: "Comma" });
+  await composer.press("Escape");
+  await page.keyboard.down(",");
+  await expect(composer).toBeFocused();
+  await page.keyboard.down(",");
+  await page.keyboard.up(",");
+  await expect(composer).toHaveValue("输入法选词中的任务\n");
+  await composer.evaluate((input: HTMLTextAreaElement) => input.setSelectionRange(input.value.length, input.value.length));
+  await page.keyboard.press(",");
+  await expect(composer).toHaveValue("输入法选词中的任务\n,");
+  await composer.press("ArrowLeft");
+  expect(await composer.evaluate((input: HTMLTextAreaElement) => input.selectionStart)).toBe("输入法选词中的任务\n".length);
+  await composer.dispatchEvent("keydown", { key: "Enter", code: "Enter", repeat: true });
   expect(submissions).toHaveLength(0);
 
   await composer.fill("已经完成选词的中文任务");
@@ -3360,7 +3775,8 @@ test("终端和节点文件按当前会话或新会话所选的工作空间打�
   expect(await openedUrls()).toEqual([`/nodes/${node.id}/terminal?workspace=qa-workspace`]);
   const nodeTools = page.locator(".node-tool-buttons");
   await expect(nodeTools).toContainText("终端将在“Controller Center”中打开");
-  await nodeTools.getByRole("button", { name: "新开终端" }).click();
+  await nodeTools.getByRole("button", { name: "终端操作" }).hover();
+  await page.getByRole("button", { name: "新开终端（全屏）" }).click();
   expect((await openedUrls())[1]).toBe(`/nodes/${node.id}/terminal?workspace=qa-workspace`);
   await nodeTools.getByRole("button", { name: "节点文件" }).click();
   expect((await openedUrls())[2]).toBe(`/nodes/${node.id}/files?workspace=qa-workspace`);
@@ -3376,6 +3792,109 @@ test("终端和节点文件按当前会话或新会话所选的工作空间打�
   expect((await openedUrls())[3]).toBe(`/nodes/${node.id}/terminal?workspace=qa-project`);
   await nodeTools.getByRole("button", { name: "节点文件" }).click();
   expect((await openedUrls())[4]).toBe(`/nodes/${node.id}/files?workspace=qa-project`);
+});
+
+test("对话终端跟随对话，节点历史终端打开原对话", async ({ page }, testInfo) => {
+  const desktop = testInfo.project.name === "desktop";
+  test.skip(!desktop && testInfo.project.name !== "mobile", "覆盖鼠标悬停和手机点击");
+  await mockControlCenter(page, { idleConversation: true });
+  const second = { ...conversation, id: "qa-other-conversation", title: "另一个对话", latestRunStatus: null };
+  const saved = { id: "c3e01a72-7a2e-4cb7-bcd6-92fe83531105", conversationId: conversation.id, conversationTitle: conversation.title,
+    createdAt: Date.parse(now), user: "tester", cwd: "/workspace/controller-center", workspaceId: conversation.workspaceId, status: "detached" };
+  const endpoint = `/api/node-tools/nodes/${node.id}/terminal-sessions`;
+  const requests: Array<{ conversationId: string; workspaceId: string }> = [];
+  const exitReplies: Array<() => void> = [];
+  const nativeDialogs: string[] = [];
+  const terminalInput: string[] = [];
+  page.on("dialog", (dialog) => { nativeDialogs.push(dialog.type()); void dialog.dismiss(); });
+  await page.route("**/api/nodes", (route) => route.fulfill({ json: { data: [{ ...node, capabilities: ["terminal_pty_v1", "terminal_workspace_v1", "terminal_sessions_v1"] }] } }));
+  await page.route((url) => url.pathname === "/api/conversations", (route) => route.fulfill({ json: { data: [conversation, second] } }));
+  await page.route((url) => url.pathname === `/api/conversations/${second.id}`, (route) => route.fulfill({ json: {
+    conversation: second, messages: [], runs: [], approvals: [], attachments: [], messagePage: { hasMore: false, before: null },
+  } }));
+  await page.route(`**/api/node-tools/nodes/${node.id}/info`, (route) => route.fulfill({ json: { online: true, terminal: true, terminalSessions: true, files: true } }));
+  await page.route(`**${endpoint}`, (route) => {
+    if (route.request().method() !== "POST") return route.fulfill({ json: { sessions: requests.length ? [saved] : [] } });
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({ json: { session: saved } });
+  });
+  await page.routeWebSocket(`**${endpoint}/${saved.id}/connect`, (socket) => {
+    socket.onMessage((raw) => {
+      const { action, data } = JSON.parse(String(raw));
+      if (action === "input") terminalInput.push(data);
+      if (action === "close") {
+        exitReplies.push(() => socket.send(JSON.stringify({ action: "terminal.session.exit", id: saved.id, reason: "终端已结束" })));
+        return;
+      }
+      if (action !== "attach") return;
+      const address = { id: saved.id, attachmentId: "test-attachment" };
+      socket.send(JSON.stringify({ action: "terminal.session.screen", ...address, cols: 80, rows: 24 }));
+      socket.send(JSON.stringify({ action: "terminal.session.attached", ...address }));
+    });
+    socket.send(JSON.stringify({ action: "terminal.session.connected", session: saved }));
+  });
+  await page.goto("/");
+  const header = page.locator(desktop ? ".chat-header" : ".mobile-chat-topbar");
+  const pane = page.getByRole("region", { name: "对话终端" });
+  const title = desktop ? header.locator(".chat-title") : header.locator("div > strong");
+  const select = async (name: string) => {
+    if (!desktop) await header.getByRole("button", { name: "打开历史会话" }).click();
+    await page.locator(".conversation-card").filter({ hasText: name }).click();
+    await expect(title).toHaveText(name);
+  };
+
+  await header.getByRole("button", { name: "终端", exact: true }).click();
+  await expect(pane.getByRole("status")).toHaveText("已连接");
+  const shellInput = pane.locator(".xterm-helper-textarea");
+  await shellInput.press(",");
+  await expect.poll(() => terminalInput.join("")).toBe(",");
+  await expect(shellInput).toBeFocused();
+  expect(requests[0]).toMatchObject({ conversationId: conversation.id, workspaceId: conversation.workspaceId });
+  let placement = await pane.boundingBox();
+  if (desktop) {
+    const bar = (await pane.locator(".node-terminal-identity").boundingBox())!;
+    await page.mouse.move(bar.x + 50, bar.y + 14); await page.mouse.down(); await page.mouse.move(bar.x + 100, bar.y + 44); await page.mouse.up();
+    expect((await pane.boundingBox())!.x).toBeGreaterThan(placement!.x + 30);
+    const corner = (await pane.locator('[data-edge="se"]').boundingBox())!;
+    await page.mouse.move(corner.x + 6, corner.y + 6); await page.mouse.down(); await page.mouse.move(corner.x + 36, corner.y + 26); await page.mouse.up();
+    expect((await pane.boundingBox())!.width).toBeGreaterThan(placement!.width + 15);
+    placement = await pane.boundingBox();
+  }
+  await select(second.title);
+  await expect(pane).toHaveCount(0);
+  await select(conversation.title);
+  await expect(pane.getByRole("status")).toHaveText("已连接");
+  expect(await pane.boundingBox()).toEqual(placement);
+  expect(requests).toHaveLength(1);
+  if (desktop) await pane.getByRole("button", { name: "收起终端" }).click();
+  else await page.evaluate(() => history.back());
+  await expect(pane).toHaveCount(0);
+  await select(second.title);
+  const beforeJump = requests.length;
+  if (!desktop) await header.getByRole("button", { name: "打开节点列表" }).click();
+  const actions = page.getByRole("button", { name: "终端操作" });
+  if (desktop) await actions.hover(); else await actions.tap();
+  const menu = page.getByRole("group", { name: "终端操作菜单" });
+  await menu.getByRole("button", { name: new RegExp(conversation.title, "u") }).click();
+  await expect(title).toHaveText(conversation.title);
+  await expect(pane.getByRole("status")).toHaveText("已连接");
+  expect(requests).toHaveLength(beforeJump);
+
+  const end = pane.getByRole("button", { name: "结束终端", exact: true });
+  const confirm = page.getByRole("dialog", { name: "结束对话终端？" });
+  await end.click();
+  await expect(confirm).toBeVisible();
+  await confirm.getByRole("button", { name: "取消", exact: true }).click();
+  await expect(pane.getByRole("status")).toHaveText("已连接");
+  expect(exitReplies).toHaveLength(0);
+  await end.click();
+  await confirm.getByRole("button", { name: "确认结束", exact: true }).click();
+  await expect.poll(() => exitReplies.length).toBe(1);
+  await expect(pane).toBeVisible();
+  exitReplies[0]!();
+  await expect(pane).toHaveCount(0);
+  await expect(header.getByRole("button", { name: "终端", exact: true })).toHaveAttribute("aria-expanded", "false");
+  expect(nativeDialogs).toEqual([]);
 });
 
 test("手机返回手势逐层关闭侧栏、弹窗和浮层，全部关闭后才离开页面", async ({ page }, testInfo) => {

@@ -11,6 +11,7 @@ let harness: Awaited<ReturnType<typeof nodeToolsHarness>>;
 test.beforeEach(async ({ context }, testInfo) => {
   test.skip(testInfo.project.name !== 'desktop', 'Node tools initially target desktop Chrome');
   harness = await nodeToolsHarness({ webDirectory: path.resolve('dist'), direct: testInfo.title.includes('直连'),
+    retainedTerminals: testInfo.title.includes('可恢复终端'),
     stunUrls: testInfo.title.includes('Cloudflare STUN') ? ['stun:stun.cloudflare.com:3478'] : testInfo.title.includes('STUN 默认') ? undefined : [] });
   await context.addCookies([{ name: 'test-session', value: 'one', url: harness.origin }]);
 });
@@ -718,6 +719,56 @@ test('关闭运行中终端需要确认且取消后保留连接', async ({ page 
   await page.close({ runBeforeUnload: true });
   const confirmation = await confirmed; expect(confirmation.type()).toBe('beforeunload'); await confirmation.accept();
   await closed;
+});
+
+test('可恢复终端关页后保留同一个 Shell 和输出，另一个设备可以接回并结束', async ({ page, browser }) => {
+  await page.goto(`${harness.origin}/nodes/node/terminal`);
+  await expect(page.getByRole('status')).toHaveText('已连接');
+  const link = page.url();
+  expect(new URL(link).searchParams.get('session')).toBeTruthy();
+  await page.locator('.xterm-helper-textarea').focus();
+  await page.keyboard.insertText(`export CC_VALUE=keep-me; printf 'CC_%s=%s\\n' PID "$$"; sleep 1; printf 'CC_%s\\n' DETACHED_OUTPUT`);
+  await page.keyboard.press('Enter');
+  const before = page.locator('.xterm-rows');
+  await expect(before).toContainText(/CC_PID=\d+/u);
+  const pid = /CC_PID=(\d+)/u.exec(await before.innerText())![1];
+  await page.close({ runBeforeUnload: true });
+
+  const second = await browser.newContext({ viewport: { width: 900, height: 650 } });
+  try {
+    await second.addCookies([{ name: 'test-session', value: 'two', url: harness.origin }]);
+    const endpoint = '/api/node-tools/nodes/node/terminal-sessions';
+    await expect.poll(async () => (await (await harness.request(endpoint)).json()).sessions[0]?.status).toBe('detached');
+    const other = await second.newPage();
+    await other.goto(link);
+    await expect(other.getByRole('status')).toHaveText('已连接');
+    const output = other.locator('.xterm-rows');
+    await expect(output).toContainText(`CC_PID=${pid}`);
+    await expect(output).toContainText('CC_DETACHED_OUTPUT');
+    await other.locator('.xterm-helper-textarea').focus();
+    await other.keyboard.insertText(`printf 'CC_%s=%s/%s\\n' RESUMED "$$" "$CC_VALUE"`);
+    await other.keyboard.press('Enter');
+    await expect(output).toContainText(`CC_RESUMED=${pid}/keep-me`);
+
+    const takeover = await second.newPage();
+    await takeover.goto(link);
+    await expect(takeover.getByRole('status')).toHaveText('另一个窗口正在操作');
+    await takeover.getByRole('button', { name: '接管输入' }).click();
+    await expect(takeover.getByRole('status')).toHaveText('已连接');
+    await expect(other.getByRole('status')).toHaveText('另一个窗口正在操作');
+    await expect(takeover.locator('.xterm-rows')).toContainText(`CC_RESUMED=${pid}/keep-me`);
+    await takeover.locator('.xterm-helper-textarea').focus();
+    await takeover.keyboard.insertText(`printf '\\033[?1049h\\033[HCC_%s\\n' ALT_SCREEN; sleep 20`);
+    await takeover.keyboard.press('Enter');
+    await expect(takeover.locator('.xterm-rows')).toContainText('CC_ALT_SCREEN');
+    await other.getByRole('button', { name: '接管输入' }).click();
+    await expect(other.getByRole('status')).toHaveText('已连接');
+    await expect(other.locator('.xterm-rows')).toContainText('CC_ALT_SCREEN');
+    other.once('dialog', (dialog) => void dialog.accept());
+    await other.getByRole('button', { name: '结束终端' }).click();
+    await expect(takeover.getByRole('status')).toHaveText('终端已结束');
+    await expect.poll(async () => (await (await harness.request(endpoint)).json()).sessions).toEqual([]);
+  } finally { await second.close(); }
 });
 for (const mode of ['button', 'shell'] as const) {
   test(`终端结束后关闭标签页不再确认（${mode}）`, async ({ page }) => {

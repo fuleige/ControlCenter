@@ -16,6 +16,7 @@ import type {
   Run,
   TaskCenterEntry,
   TaskCenterPolicy,
+  UserDialogueDirection,
   Workspace,
   WorkspaceFileDescriptor,
 } from "./types";
@@ -335,6 +336,20 @@ export async function getConversation(id: string, options: { beforeMessage?: str
     // Allows the Web and Control Plane to be restarted independently during a rolling deployment.
     messagePage: result.messagePage ?? { hasMore: false, before: null },
   };
+}
+
+export async function getUserDialogue(
+  id: string,
+  direction: UserDialogueDirection,
+  anchorMessage: string | undefined,
+  signal: AbortSignal,
+): Promise<{ messageId: string | null; detail: ConversationDetail } | null> {
+  const query = new URLSearchParams({ direction });
+  if (anchorMessage) query.set("anchorMessage", anchorMessage);
+  const result = await api<{ target: { messageId: string | null; detail: ConversationDetail } | null }>(
+    `/api/conversations/${encodeURIComponent(id)}/user-dialogue?${query}`, { signal },
+  );
+  return result.target;
 }
 
 export async function openWorkspaceFile(
