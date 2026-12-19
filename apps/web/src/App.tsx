@@ -4429,11 +4429,6 @@ function ChatPanel({
     setFileHistoryOpen(false);
     setSideChatOpen((current) => !current);
   }
-  function toggleTerminal(): void {
-    if (!hasConversationTerminal) { openNodeTerminal(node!.id, workspace?.id); return; }
-    onToggleTerminal();
-  }
-
   return (
     <main className={`chat-pane ${isDraft ? "draft-state" : ""}`} aria-label={isDraft ? "新会话" : `对话：${conversation?.title ?? "正在加载"}`}>
       <header className="chat-header">
@@ -4447,15 +4442,14 @@ function ChatPanel({
         </div>
         {showSideChat && <button type="button" className="chat-header-action" disabled={!supportsSideChat}
           title={sideChatTitle} aria-expanded={sideChatOpen} onClick={toggleSideChat}>临时提问</button>}
-        <button
+        {hasConversationTerminal && <button
           type="button"
           className="chat-header-action"
-          disabled={!terminalOpen && (node.status !== "online" || !node.capabilities?.includes("terminal_pty_v1"))}
-          aria-expanded={hasConversationTerminal ? terminalOpen : undefined}
-          title={node.status !== "online" ? "节点离线" : !node.capabilities?.includes("terminal_pty_v1") ? "需升级 Agent 才能使用终端"
-            : hasConversationTerminal ? "打开或收起当前对话的终端" : workspace ? `在工作空间“${workspace.name}”中打开终端${node.capabilities?.includes("terminal_workspace_v1") ? "" : "（需升级 Agent，当前会在默认目录打开）"}` : "打开终端"}
-          onClick={toggleTerminal}
-        ><ToolIcon name="terminal" /><span>终端</span></button>
+          disabled={!terminalOpen && node.status !== "online"}
+          aria-expanded={terminalOpen}
+          title={node.status === "online" ? "打开或收起当前对话的终端" : "节点离线"}
+          onClick={onToggleTerminal}
+        ><ToolIcon name="terminal" /><span>终端</span></button>}
       </header>
       <header className={`mobile-chat-topbar${showSideChat ? " with-side-chat" : ""}${hasConversationTerminal ? " with-terminal" : ""}`}>
         <button type="button" onClick={() => { setFileHistoryOpen(false); setSideChatOpen(false); onOpenNodes(); }} aria-label="打开节点列表"><NodesIcon /><span>节点</span></button>
@@ -4465,15 +4459,14 @@ function ChatPanel({
         {showSideChat && <button type="button" disabled={!supportsSideChat} className={sideChatOpen ? "active" : ""}
           title={sideChatTitle} aria-label="临时提问" aria-expanded={sideChatOpen} onClick={toggleSideChat}><strong aria-hidden="true">?</strong><span>提问</span></button>}
         {hasConversationTerminal && <button type="button" disabled={!terminalOpen && node.status !== "online"} className={terminalOpen ? "active" : ""}
-          aria-label="终端" aria-expanded={terminalOpen} onClick={toggleTerminal}><ToolIcon name="terminal" /><span>终端</span></button>}
-        <button
+          aria-label="终端" aria-expanded={terminalOpen} onClick={onToggleTerminal}><ToolIcon name="terminal" /><span>终端</span></button>}
+        {conversationId && <button
           type="button"
-          disabled={!conversationId}
           className={fileHistoryOpen ? "active" : ""}
           aria-label={`打开本会话文件，${openedFiles.length} 个历史文件`}
           aria-expanded={fileHistoryOpen}
           onClick={() => { setSideChatOpen(false); setFileHistoryOpen((current) => !current); }}
-        ><FilesIcon /><span>文件</span>{openedFiles.length > 0 && <b>{openedFiles.length > 99 ? "99+" : openedFiles.length}</b>}</button>
+        ><FilesIcon /><span>文件</span>{openedFiles.length > 0 && <b>{openedFiles.length > 99 ? "99+" : openedFiles.length}</b>}</button>}
       </header>
       {fileHistoryOpen && fileContext && <>
         <button className="conversation-files-backdrop" type="button" aria-label="折叠文件侧边栏" onClick={() => setFileHistoryOpen(false)} />

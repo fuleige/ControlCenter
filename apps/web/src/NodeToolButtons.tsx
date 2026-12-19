@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { TerminalSessionView } from '@controller-center/protocol';
 import { listTerminalSessions, toolInfo, type ToolInfo } from './node-tools-api';
@@ -18,6 +18,7 @@ export function openNodeTerminal(nodeId: string, workspaceId?: string | null, se
 }
 
 const sessionLabels: Record<TerminalSessionView['status'], string> = { attached: '使用中', detached: '可恢复', offline: '节点离线' };
+const hoverOpenDelayMs = 300;
 
 export function NodeToolButtons({ nodeId, online, workspace, supportsSessions, openSession }: {
   nodeId: string; online: boolean; workspace?: { id: string; name: string } | null; supportsSessions: boolean;
@@ -32,12 +33,14 @@ export function NodeToolButtons({ nodeId, online, workspace, supportsSessions, o
   const [position, setPosition] = useState({ left: 8, top: 8, width: 270, above: false, height: 260 });
   const anchor = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
+  const hoverOpenTimer = useRef<number | undefined>(undefined);
   const closeTimer = useRef<number | undefined>(undefined);
   const focusMenu = useRef(false);
   const menuId = useId();
   const canCreate = online && Boolean(info?.terminal);
   const managed = supportsSessions || Boolean(info?.terminalSessions);
   useBackLayer(show, () => setShow(false), BackLayer.dialog);
+  const cancelHoverOpen = useCallback(() => window.clearTimeout(hoverOpenTimer.current), []);
   const cancelClose = () => window.clearTimeout(closeTimer.current);
   const scheduleClose = () => { cancelClose(); closeTimer.current = window.setTimeout(() => setShow(false), 160); };
   useEffect(() => {
@@ -45,7 +48,17 @@ export function NodeToolButtons({ nodeId, online, workspace, supportsSessions, o
     if (online) void toolInfo(nodeId).then((result) => { if (active) setInfo(result); }).catch(() => { if (active) setError('无法读取节点工具状态'); });
     return () => { active = false; };
   }, [nodeId, online]);
-  useEffect(() => () => window.clearTimeout(closeTimer.current), []);
+  useEffect(() => {
+    const cancelHoverOnScroll = (event: Event) => {
+      if (event.target instanceof Node && event.target.contains(anchor.current)) cancelHoverOpen();
+    };
+    window.addEventListener('scroll', cancelHoverOnScroll, true);
+    return () => {
+      window.removeEventListener('scroll', cancelHoverOnScroll, true);
+      cancelHoverOpen();
+      window.clearTimeout(closeTimer.current);
+    };
+  }, [cancelHoverOpen]);
   useEffect(() => {
     if (!show) return;
     const controller = new AbortController();
@@ -85,10 +98,38 @@ export function NodeToolButtons({ nodeId, online, workspace, supportsSessions, o
   const terminalTitle = managed || canCreate ? '新开或恢复终端' : hint;
   return <div className="node-tool-buttons" role="group" aria-label="节点工具">
     <button ref={anchor} type="button" disabled={!canCreate && !managed} title={terminalTitle} aria-expanded={show} aria-controls={show ? menuId : undefined}
-      onPointerEnter={(event) => { if (event.pointerType === 'mouse' && window.matchMedia('(hover: hover)').matches) { cancelClose(); setShow(true); } }}
-      onPointerLeave={(event) => { if (event.pointerType === 'mouse') scheduleClose(); }}
-      onClick={(event) => { cancelClose(); setJumpError(''); if (event.detail === 0 && !show) focusMenu.current = true; setShow((open) => event.detail === 0 || !window.matchMedia('(hover: hover)').matches ? !open : true); }}
-      onKeyDown={(event) => { if (event.key === 'ArrowDown') { event.preventDefault(); if (show) menu.current?.focus(); else { focusMenu.current = true; setShow(true); } } }}>
+      onPointerEnter={(event) => {
+        if (event.pointerType !== 'mouse' || !window.matchMedia('(hover: hover)').matches) return;
+        cancelClose();
+        if (show) return;
+        cancelHoverOpen();
+        hoverOpenTimer.current = window.setTimeout(() => {
+          if (anchor.current?.matches(':hover:enabled')) setShow(true);
+        }, hoverOpenDelayMs);
+      }}
+      onPointerLeave={(event) => {
+        if (event.pointerType !== 'mouse') return;
+        cancelHoverOpen();
+        scheduleClose();
+      }}
+      onClick={(event) => {
+        cancelHoverOpen();
+        cancelClose();
+        setJumpError('');
+        if (event.detail === 0 && !show) focusMenu.current = true;
+        setShow((open) => event.detail === 0 || !window.matchMedia('(hover: hover)').matches ? !open : true);
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== 'ArrowDown') return;
+        event.preventDefault();
+        cancelHoverOpen();
+        cancelClose();
+        if (show) menu.current?.focus();
+        else {
+          focusMenu.current = true;
+          setShow(true);
+        }
+      }}>
       <ToolIcon name="terminal" /><span>终端操作</span>
     </button>
     <button type="button" disabled={!online || !info?.files}

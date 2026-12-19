@@ -2641,9 +2641,12 @@ test("完成的回复显示并保留节点计算的平均输出速度", async ({
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
-test("首条消息发送成功后新建会话不会恢复已发送的草稿", async ({ page }) => {
+test("首条消息创建会话后显示工具，再次新建时清空已发送的草稿", async ({ page }) => {
   const submissions: Array<{ prompt: string }> = [];
   await mockControlCenter(page, { unopenedNode: true });
+  await page.route("**/api/nodes", (route) => route.fulfill({ json: {
+    data: [{ ...node, capabilities: [CODEX_SIDE_CHAT_CAPABILITY, "terminal_pty_v1", "terminal_sessions_v1"] }],
+  } }));
   await page.route("**/api/conversations/start", async (route) => {
     submissions.push(route.request().postDataJSON() as { prompt: string });
     await route.fulfill({ json: { conversation, run, deduplicated: false } });
@@ -2651,15 +2654,26 @@ test("首条消息发送成功后新建会话不会恢复已发送的草稿", as
 
   await page.goto("/");
   await openNewChat(page);
+  const chat = page.locator(".chat-pane");
+  const conversationTools = [
+    chat.getByRole("button", { name: "终端", exact: true }),
+    chat.getByRole("button", { name: "临时提问", exact: true }),
+    chat.getByRole("button", { name: /本会话文件/u }),
+    chat.getByRole("button", { name: "上一条用户对话", exact: true }),
+    chat.getByRole("button", { name: "下一条用户对话", exact: true }),
+  ];
+  for (const button of conversationTools) await expect(button).toHaveCount(0);
   const composer = page.locator(".composer textarea");
   await composer.fill("发送后不应重新出现的中文任务");
   await page.getByRole("button", { name: "发送" }).click();
   await expect(page.locator(".chat-title strong")).toHaveText(conversation.title);
+  for (const button of conversationTools) await expect(button).toBeVisible();
   expect(submissions).toEqual([expect.objectContaining({ prompt: "发送后不应重新出现的中文任务" })]);
   expect(await page.evaluate(() => localStorage.getItem("controller-center:composer:qa-node:new"))).toBeNull();
 
   await openNewChat(page);
   await expect(page.getByRole("heading", { name: "开始一个新会话" })).toBeVisible();
+  for (const button of conversationTools) await expect(button).toHaveCount(0);
   await expect(composer).toHaveValue("");
 });
 
@@ -3751,8 +3765,57 @@ test("任务中心可多选或全部清除记录，进行中的任务不可选�
   await expect(tasks.getByRole("textbox", { name: "搜索全局任务" })).toHaveValue("运行中");
 });
 
-test("终端和节点文件按当前会话或新会话所选的工作空间打开", async ({ page }) => {
-  test.skip(test.info().project.name !== "desktop", "标题栏终端按钮只在桌面显示");
+test("节点终端菜单等待鼠标停留，滑过或滚动列表时保持收起", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== "desktop", "悬停交互在桌面验证");
+  await mockControlCenter(page);
+  const otherNodes = Array.from({ length: 20 }, (_, index) => ({
+    ...node, id: `other-node-${index}`, name: `其他节点 ${index}`,
+  }));
+  await page.route("**/api/nodes", (route) => route.fulfill({ json: { data: [node, ...otherNodes] } }));
+  await page.route(`**/api/node-tools/nodes/${node.id}/info`, (route) => {
+    return route.fulfill({ json: { online: true, terminal: true, files: true } });
+  });
+  await page.goto("/");
+  const list = page.locator(".node-list");
+  const tools = list.getByRole("group", { name: "节点工具" });
+  const terminal = tools.getByRole("button", { name: "终端操作" });
+  const files = tools.getByRole("button", { name: "节点文件" });
+  const menu = page.getByRole("group", { name: "终端操作菜单" });
+  await expect(terminal).toBeEnabled();
+  await page.clock.install();
+  await page.clock.pauseAt(new Date());
+
+  await terminal.hover();
+  await page.clock.runFor(100);
+  await expect(menu).toHaveCount(0);
+  await files.hover();
+  await page.clock.runFor(350);
+  await expect(menu).toHaveCount(0);
+
+  await terminal.hover();
+  await list.evaluate((element) => new Promise<void>((resolve) => {
+    element.addEventListener("scroll", () => resolve(), { once: true });
+    element.scrollTop += 8;
+  }));
+  expect(await terminal.evaluate((button) => button.matches(":hover"))).toBe(true);
+  await page.clock.runFor(350);
+  await expect(menu).toHaveCount(0);
+
+  await files.hover();
+  await terminal.hover();
+  await page.clock.runFor(300);
+  await expect(menu).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await terminal.click();
+  await expect(menu).toBeVisible();
+  await page.keyboard.press("Escape");
+  await terminal.press("ArrowDown");
+  await expect(menu).toBeFocused();
+});
+
+test("节点终端和节点文件按当前会话或新会话所选的工作空间打开", async ({ page }) => {
+  test.skip(test.info().project.name !== "desktop", "桌面节点菜单的工作空间选择");
   await mockControlCenter(page);
   const project = { ...node.workspaces[0], id: "qa-project", name: "项目 A", path: "/workspace/project-a", isDefault: false };
   await page.route("**/api/nodes", async (route) => {
@@ -3771,15 +3834,16 @@ test("终端和节点文件按当前会话或新会话所选的工作空间打�
   const header = page.locator(".chat-header");
   await expect(header.locator(".chat-title")).toHaveText(conversation.title);
   await expect(header.locator(".chat-header-node")).toContainText(node.name);
-  await header.getByRole("button", { name: "终端" }).click();
-  expect(await openedUrls()).toEqual([`/nodes/${node.id}/terminal?workspace=qa-workspace`]);
+  await expect(header.getByRole("button", { name: "终端", exact: true })).toHaveCount(0);
   const nodeTools = page.locator(".node-tool-buttons");
+  const terminalActions = nodeTools.getByRole("button", { name: "终端操作" });
+  const newTerminal = page.getByRole("button", { name: "新开终端（全屏）" });
   await expect(nodeTools).toContainText("终端将在“Controller Center”中打开");
-  await nodeTools.getByRole("button", { name: "终端操作" }).hover();
-  await page.getByRole("button", { name: "新开终端（全屏）" }).click();
-  expect((await openedUrls())[1]).toBe(`/nodes/${node.id}/terminal?workspace=qa-workspace`);
+  await terminalActions.hover();
+  await newTerminal.click();
+  expect(await openedUrls()).toEqual([`/nodes/${node.id}/terminal?workspace=qa-workspace`]);
   await nodeTools.getByRole("button", { name: "节点文件" }).click();
-  expect((await openedUrls())[2]).toBe(`/nodes/${node.id}/files?workspace=qa-workspace`);
+  expect((await openedUrls())[1]).toBe(`/nodes/${node.id}/files?workspace=qa-workspace`);
   await page.screenshot({ path: "test-results/chat-header-desktop.png" });
 
   // A draft follows the workspace picked in the composer.
@@ -3788,10 +3852,11 @@ test("终端和节点文件按当前会话或新会话所选的工作空间打�
   await page.getByRole("combobox", { name: "选择工作空间" }).selectOption("qa-project");
   await expect(header.locator(".chat-header-workspace")).toHaveText(/项目 A/u);
   await expect(nodeTools).toContainText("终端将在“项目 A”中打开");
-  await header.getByRole("button", { name: "终端" }).click();
-  expect((await openedUrls())[3]).toBe(`/nodes/${node.id}/terminal?workspace=qa-project`);
+  await terminalActions.click();
+  await newTerminal.click();
+  expect((await openedUrls())[2]).toBe(`/nodes/${node.id}/terminal?workspace=qa-project`);
   await nodeTools.getByRole("button", { name: "节点文件" }).click();
-  expect((await openedUrls())[4]).toBe(`/nodes/${node.id}/files?workspace=qa-project`);
+  expect((await openedUrls())[3]).toBe(`/nodes/${node.id}/files?workspace=qa-project`);
 });
 
 test("对话终端跟随对话，节点历史终端打开原对话", async ({ page }, testInfo) => {

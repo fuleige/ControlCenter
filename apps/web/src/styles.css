@@ -2372,6 +2372,7 @@ button.message-attachment:hover { border-color: #9ebbef; background: #fff; color
     box-shadow: 0 5px 18px rgb(15 23 42 / 5%);
     backdrop-filter: blur(14px);
   }
+  .draft-state .mobile-chat-topbar { grid-template-columns: auto auto minmax(0, 1fr) auto; }
   .mobile-chat-topbar > div { min-width: 0; padding: 0 5px; }
   .mobile-chat-topbar > div strong, .mobile-chat-topbar > div small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .mobile-chat-topbar > div strong { color: #344054; font-size: 11px; }
