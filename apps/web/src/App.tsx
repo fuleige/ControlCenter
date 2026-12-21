@@ -27,7 +27,7 @@ import { runtimeDefaults, runtimeLabel, supportsFastMode } from "./conversation-
 import { OutputSpeed } from "./OutputSpeed";
 import { RuntimeIcon } from "./RuntimeIcon";
 import { SideChatPanel } from "./SideChatPanel";
-import { setTheme, useTheme, type Theme } from "./theme";
+import { defaultThemeTimeZone, saveAppearancePreferences, setTheme, themeTimeZones, useAppearancePreferences, useTheme, type AppearancePreferences, type Theme } from "./theme";
 import { KnowledgeEditor, KnowledgePage } from "./KnowledgePage";
 import type { KnowledgeDraft } from "./knowledge-drafts";
 import { CODEX_SIDE_CHAT_CAPABILITY, TERMINAL_SESSION_CAPABILITY, type TerminalSessionView } from "@controller-center/protocol";
@@ -3060,7 +3060,28 @@ function SettingsPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [section, setSection] = useState<"defaults" | "appearance" | "workspaces" | "enrollment">("defaults");
-  const theme = useTheme();
+  const savedAppearance = useAppearancePreferences();
+  const [appearanceDraft, setAppearanceDraft] = useState<Partial<AppearancePreferences>>({});
+  const [appearanceError, setAppearanceError] = useState(false);
+  const appearance = { ...savedAppearance, ...appearanceDraft };
+  const appearanceChanged = appearance.theme !== savedAppearance.theme || appearance.terminal !== savedAppearance.terminal
+    || appearance.timeZone !== savedAppearance.timeZone;
+
+  function editAppearance(changes: Partial<AppearancePreferences>) {
+    setAppearanceDraft((draft) => ({ ...draft, ...changes }));
+    setAppearanceError(false);
+  }
+
+  function saveAppearance(event: FormEvent) {
+    event.preventDefault();
+    if (!appearanceChanged) return;
+    try {
+      saveAppearancePreferences(appearanceDraft);
+      onClose();
+    } catch {
+      setAppearanceError(true);
+    }
+  }
 
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -3123,14 +3144,35 @@ function SettingsPanel({
           })}
           {error && <p className="form-error">{error}</p>}
           <div className="settings-actions"><button type="button" onClick={onClose}>取消</button><button className="primary-button" disabled={busy}>{busy ? "保存中…" : "保存设置"}</button></div>
-        </form> : section === "appearance" ? <section className="settings-form">
+        </form> : section === "appearance" ? <form className="settings-form appearance-settings" onSubmit={saveAppearance}>
           <div className="settings-copy"><h3>外观</h3></div>
-          <fieldset className="theme-options">
-            <legend>界面主题</legend>
-            <label><input type="radio" name="theme" checked={theme === "dark"} onChange={() => setTheme("dark")} /><span>夜间模式</span></label>
-            <label><input type="radio" name="theme" checked={theme === "light"} onChange={() => setTheme("light")} /><span>日间模式</span></label>
-          </fieldset>
-        </section> : section === "workspaces"
+          <div className="appearance-fields">
+            <fieldset className="theme-options">
+              <legend>界面主题</legend>
+              {([["auto", "自适应"], ["light", "日间模式"], ["dark", "夜间模式"]] as const).map(([theme, label]) => <label key={theme}>
+                <input type="radio" name="theme" checked={appearance.theme === theme} onChange={() => editAppearance({ theme })} /><span>{label}</span>
+              </label>)}
+              {appearance.theme === "auto" && <div className="theme-schedule">
+                <label htmlFor="theme-time-zone">时区</label>
+                <select id="theme-time-zone" value={appearance.timeZone} onChange={(event) => editAppearance({ timeZone: event.target.value })}>
+                  {!themeTimeZones.includes(appearance.timeZone) && <option value={appearance.timeZone}>{appearance.timeZone}</option>}
+                  {themeTimeZones.map((zone) => <option key={zone} value={zone}>{zone === defaultThemeTimeZone ? "东八区（UTC+08:00）" : zone}</option>)}
+                </select>
+                <small>当地时间 07:00–19:00 使用日间模式。</small>
+              </div>}
+            </fieldset>
+            <fieldset className="theme-options">
+              <legend>终端主题</legend>
+              {([["follow", "跟随界面"], ["dark", "黑底"], ["light", "白底"]] as const).map(([terminal, label]) => <label key={terminal}>
+                <input type="radio" name="terminal-theme" checked={appearance.terminal === terminal} onChange={() => editAppearance({ terminal })} /><span>{label}</span>
+              </label>)}
+            </fieldset>
+          </div>
+          <div className="appearance-actions">
+            {appearanceError && <p className="form-error" role="alert">浏览器无法保存外观设置，请重试。</p>}
+            <div className="settings-actions"><button type="button" onClick={onClose}>取消</button><button type="submit" className="primary-button" disabled={!appearanceChanged}>保存设置</button></div>
+          </div>
+        </form> : section === "workspaces"
           ? <WorkspaceSettings nodes={nodes} initialNodeId={selectedNodeId} onChanged={onNodesChanged} />
           : <EnrollmentSettings nodes={[...nodes, ...removedRuntimes]} onNodesChanged={onNodesChanged} />}
       </div>

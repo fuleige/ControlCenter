@@ -1120,6 +1120,7 @@ test("大文件、目录和读取失败提示直接给出节点文件入口", as
 test("对话本地链接由当前 Agent 读取并在新标签页支持相对 TSV 预览", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== "desktop", "文件预览行为在桌面项目验证一次");
   const { workspaceFileRequests } = await mockControlCenter(page);
+  await page.addInitScript(() => localStorage.setItem("controller-center:theme", "dark"));
   await page.goto("/");
 
   const externalLink = page.getByRole("link", { name: "访问外部文档" });
@@ -3179,8 +3180,9 @@ test('安装包复制权限被拒时保留手动链接且生成失败显示原�
   await expect(copy).toBeEnabled();
 });
 
-test("夜间模式默认开启，可用设置和桌面快捷按钮切换并保留选择", async ({ page }, testInfo) => {
+test("主题默认自适应，时区、桌面快捷切换和终端设置可保留", async ({ page }, testInfo) => {
   await mockControlCenter(page);
+  await page.clock.setFixedTime(new Date("2026-12-20T13:00:00Z"));
   await page.emulateMedia({ colorScheme: "light" });
   await page.goto("/");
 
@@ -3196,6 +3198,41 @@ test("夜间模式默认开启，可用设置和桌面快捷按钮切换并保�
   await expect(toolbarColor).toHaveAttribute("content", "#10151e");
   await expect(page.locator("body")).toHaveCSS("background-color", "rgb(16, 21, 30)");
   await expect(page.locator(".chat-pane")).toHaveCSS("background-color", "rgb(16, 21, 30)");
+  await expect(root).toHaveAttribute("data-terminal-theme", "dark");
+
+  await openAppearance();
+  const auto = settings.getByRole("radio", { name: "自适应" });
+  const timeZone = settings.getByRole("combobox", { name: "时区" });
+  const save = settings.getByRole("button", { name: "保存设置" });
+  const cancel = settings.getByRole("button", { name: "取消", exact: true });
+  const terminalTheme = settings.getByRole("group", { name: "终端主题" });
+  const follow = terminalTheme.getByRole("radio", { name: "跟随界面" });
+  await expect(auto).toBeChecked();
+  await expect(follow).toBeChecked();
+  await expect(timeZone).toHaveValue("Asia/Shanghai");
+  await expect(save).toBeInViewport({ ratio: 1 });
+  await expect(save).toBeDisabled();
+  await timeZone.selectOption("UTC");
+  await expect(root).toHaveAttribute("data-theme", "dark");
+  await expect(save).toBeEnabled();
+  await cancel.click();
+  await expect(settings).toBeHidden();
+  await openAppearance();
+  await expect(timeZone).toHaveValue("Asia/Shanghai");
+  await expect(save).toBeDisabled();
+  await timeZone.selectOption("UTC");
+  await save.click();
+  await expect(settings).toBeHidden();
+  await expect(root).toHaveAttribute("data-theme", "light");
+  await expect(root).toHaveAttribute("data-terminal-theme", "light");
+  await page.reload();
+  await openAppearance();
+  await expect(auto).toBeChecked();
+  await expect(timeZone).toHaveValue("UTC");
+  await expect(root).toHaveAttribute("data-theme", "light");
+  await timeZone.selectOption("Asia/Shanghai");
+  await save.click();
+  await expect(root).toHaveAttribute("data-theme", "dark");
 
   if (testInfo.project.name === "desktop") {
     const footer = page.locator(".node-footer");
@@ -3217,18 +3254,51 @@ test("夜间模式默认开启，可用设置和桌面快捷按钮切换并保�
 
   await openAppearance();
   await expect(settings).toHaveCSS("background-color", "rgb(26, 33, 45)");
-  await expect(settings.getByRole("radio", { name: "夜间模式" })).toBeChecked();
+  await expect(settings.getByRole("radio", { name: testInfo.project.name === "desktop" ? "夜间模式" : "自适应" })).toBeChecked();
+  await expect(follow).toBeChecked();
+  await terminalTheme.getByRole("radio", { name: "白底" }).check();
+  await expect(root).toHaveAttribute("data-terminal-theme", "dark");
+  await expect(root).toHaveCSS("color-scheme", "dark");
 
   await settings.getByRole("radio", { name: "日间模式" }).check();
-  await expect(settings).toHaveCSS("background-color", "rgb(255, 255, 255)");
+  await expect(root).toHaveAttribute("data-theme", "dark");
+  await save.click();
+  await expect(root).toHaveAttribute("data-terminal-theme", "light");
   await expect(toolbarColor).toHaveAttribute("content", "#f4f7fb");
   await page.reload();
   await expect(root).toHaveCSS("color-scheme", "light");
   await expect(page.locator("body")).toHaveCSS("background-color", "rgb(244, 247, 251)");
   await openAppearance();
+  await expect(settings).toHaveCSS("background-color", "rgb(255, 255, 255)");
   await expect(settings.getByRole("radio", { name: "日间模式" })).toBeChecked();
+  await expect(terminalTheme.getByRole("radio", { name: "白底" })).toBeChecked();
+  await terminalTheme.getByRole("radio", { name: "黑底" }).check();
+  await save.click();
+  await expect(root).toHaveCSS("color-scheme", "light");
+  await expect(root).toHaveAttribute("data-terminal-theme", "dark");
+  await openAppearance();
+  await follow.check();
   await settings.getByRole("radio", { name: "夜间模式" }).check();
+  await save.click();
   await expect(root).toHaveCSS("color-scheme", "dark");
+  await openAppearance();
+  await expect(follow).toBeChecked();
+});
+
+test("自适应跨过东八区昼夜分界时立即切换界面和终端", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== "desktop", "按同一时钟逻辑验证一次");
+  await mockControlCenter(page);
+  await page.clock.install({ time: new Date("2026-12-20T22:58:50Z") });
+  await page.goto("/");
+  const root = page.locator("html");
+  await expect(root).toHaveAttribute("data-theme", "dark");
+  await expect(root).toHaveAttribute("data-terminal-theme", "dark");
+  await page.clock.fastForward(2 * 60_000);
+  await expect(root).toHaveAttribute("data-theme", "light");
+  await expect(root).toHaveAttribute("data-terminal-theme", "light");
+  await page.clock.fastForward(12 * 60 * 60_000);
+  await expect(root).toHaveAttribute("data-theme", "dark");
+  await expect(root).toHaveAttribute("data-terminal-theme", "dark");
 });
 
 test("设置页在列表展示注册 Token、状态和到期倒计时", async ({ page }) => {

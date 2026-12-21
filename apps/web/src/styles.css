@@ -1862,11 +1862,16 @@ button.message-attachment:hover { border-color: light-dark(#9ebbef, var(--accent
 .settings-default-fields label > span { color: light-dark(#344054, var(--text)); font-size: 12px; font-weight: 550; }
 .theme-options { margin: 0; padding: 8px; display: grid; gap: 4px; border: 1px solid var(--border); border-radius: 10px; }
 .theme-options legend { padding-inline: 5px; color: var(--muted); font-size: 12px; }
-.theme-options label { display: flex; align-items: center; gap: 10px; min-height: 42px; padding: 8px 10px; border-radius: 7px; font-size: 13px; cursor: pointer; }
-.theme-options label:hover { background: var(--surface-hover); }
-.theme-options label:has(input:checked) { background: var(--accent-soft); }
+.theme-options > label { display: flex; align-items: center; gap: 10px; min-height: 42px; padding: 8px 10px; border-radius: 7px; font-size: 13px; cursor: pointer; }
+.theme-options > label:hover { background: var(--surface-hover); }
+.theme-options > label:has(input:checked) { background: var(--accent-soft); }
 .settings-panel .theme-options input { width: 16px; height: 16px; min-height: 0; margin: 0; padding: 0; accent-color: var(--accent-fill); cursor: pointer; }
+.theme-schedule { display: grid; grid-template-columns: auto minmax(0, 220px); align-items: center; gap: 6px 10px; padding: 8px 10px; font-size: 12px; }
+.theme-schedule small { grid-column: 1 / -1; color: var(--muted); font-size: 11px; }
 .settings-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.settings-form.appearance-settings { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 12px; overflow: hidden; scrollbar-gutter: auto; }
+.appearance-fields { display: grid; align-content: start; gap: 12px; min-width: 0; overflow-y: auto; }
+.appearance-actions { border-top: 1px solid var(--border); padding-top: 12px; }
 .workspace-settings, .enrollment-settings { position: relative; }
 .workspace-node-select { min-width: 0; flex: 1; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; color: light-dark(#344054, var(--text)); font-size: 11px; font-weight: 550; }
 .workspace-settings-toolbar { display: flex; align-items: center; gap: 8px; }

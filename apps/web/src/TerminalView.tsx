@@ -5,13 +5,19 @@ import { formatErrorMessage } from './api';
 import { createTerminalSession, newTerminalId, socketUrl, terminalSessionsPath } from './node-tools-api';
 import { FileConfirmDialog, ToolIcon } from './node-tools-ui';
 import { BackLayer, useBackLayer } from './back-navigation';
-import { getTheme, useTheme, type Theme } from './theme';
+import { getTerminalTheme, useTerminalTheme, type Theme } from './theme';
 import './node-tools.css';
 
 const terminalThemes: Record<Theme, ITheme> = {
-  dark: { background: '#101318', foreground: '#e6edf3' },
+  dark: {
+    background: '#101318', foreground: '#e6edf3', cursor: '#e6edf3', cursorAccent: '#101318',
+    selectionBackground: '#294a72', selectionInactiveBackground: '#273649',
+    black: '#101318', red: '#ff818b', green: '#7bd49a', yellow: '#e9c271', blue: '#76adfb', magenta: '#d6a3ef', cyan: '#78d1dc', white: '#d4dce6',
+    brightBlack: '#8693a4', brightRed: '#ffa1aa', brightGreen: '#a4e5b2', brightYellow: '#ffe094', brightBlue: '#9fc6ff', brightMagenta: '#e8c1fb', brightCyan: '#a2e4eb', brightWhite: '#f6f8fc',
+  },
   light: {
-    background: '#f7f9fc', foreground: '#1d2939', cursor: '#1d2939', cursorAccent: '#f7f9fc', selectionBackground: '#cfe0ff',
+    background: '#f7f9fc', foreground: '#1d2939', cursor: '#1d2939', cursorAccent: '#f7f9fc',
+    selectionBackground: '#cfe0ff', selectionInactiveBackground: '#e0e7f2',
     black: '#1d2939', red: '#a82232', green: '#086442', yellow: '#80570a', blue: '#1f59b9', magenta: '#873e99', cyan: '#146477', white: '#d6dfeb',
     brightBlack: '#59687c', brightRed: '#bb2937', brightGreen: '#097444', brightYellow: '#886302', brightBlue: '#2464cb', brightMagenta: '#9148a0', brightCyan: '#087083', brightWhite: '#fff',
   },
@@ -65,7 +71,7 @@ export default function TerminalView({ nodeId, name, workspaceId, workspaceUnsup
   const [showEndConfirm, setShowEndConfirm] = useState(false);
   useBackLayer(showEndConfirm, () => setShowEndConfirm(false), BackLayer.dialog);
   const terminalInstance = useRef<XtermTerminal | null>(null); const terminalEnded = useRef(false);
-  const theme = useTheme();
+  const theme = useTerminalTheme();
   useLayoutEffect(() => {
     if (terminalInstance.current) terminalInstance.current.options.theme = terminalThemes[theme];
   }, [theme]);
@@ -164,7 +170,7 @@ export default function TerminalView({ nodeId, name, workspaceId, workspaceUnsup
       if (!active || terminalEnded.current || !container.current) return;
       const screen = container.current;
       const terminal = new Terminal({ cursorBlink: true, rightClickSelectsWord: false, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: 14, scrollback: 3000,
-        theme: terminalThemes[getTheme()] });
+        minimumContrastRatio: 4.5, theme: terminalThemes[getTerminalTheme()] });
       const fit = new FitAddon(); terminal.loadAddon(fit); terminal.open(screen); fit.fit(); terminal.focus();
       terminalInstance.current = terminal;
       let socket: WebSocket | null = null;

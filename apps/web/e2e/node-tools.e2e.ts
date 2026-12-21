@@ -397,6 +397,7 @@ test('直连缺少保存 API 时上传仍默认直连且手动中转选择保留
   await expect(page.getByRole('status').filter({ hasText: '直连可用' })).toBeVisible({ timeout: 25_000 }); await expect(page.getByRole('radio', { name: '中转上传', exact: true })).toBeChecked();
 });
 test('直连操作显示检测与可用状态且下载随选择变为蓝色', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('controller-center:theme', 'dark'));
   await installLocalPickers(page);
   await writeFile(path.join(harness.directory, '操作样式.txt'), 'controls');
   let release!: () => void; const hold = new Promise<void>(resolve => { release = resolve; });
@@ -451,6 +452,7 @@ test('直连操作显示检测与可用状态且下载随选择变为蓝色', as
   } finally { release(); await page.goto('about:blank'); }
 });
 test('文件操作清楚显示节点不支持和下载可操作状态', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('controller-center:theme', 'dark'));
   await installLocalPickers(page);
   await writeFile(path.join(harness.directory, '中转选择.txt'), 'relay');
   await page.goto(`${harness.origin}/nodes/node/files`);
@@ -727,7 +729,7 @@ test('可恢复终端关页后保留同一个 Shell 和输出，另一个设备�
   const link = page.url();
   expect(new URL(link).searchParams.get('session')).toBeTruthy();
   await page.locator('.xterm-helper-textarea').focus();
-  await page.keyboard.insertText(`export CC_VALUE=keep-me; printf 'CC_%s=%s\\n' PID "$$"; sleep 1; printf 'CC_%s\\n' DETACHED_OUTPUT`);
+  await page.keyboard.insertText(`export CC_VALUE=keep-me; printf 'CC_%s=%s\\n' PID "$$"; printf '\\033[34mCC_%s\\033[0m\\n' BLUE; sleep 1; printf 'CC_%s\\n' DETACHED_OUTPUT`);
   await page.keyboard.press('Enter');
   const before = page.locator('.xterm-rows');
   await expect(before).toContainText(/CC_PID=\d+/u);
@@ -737,6 +739,7 @@ test('可恢复终端关页后保留同一个 Shell 和输出，另一个设备�
   const second = await browser.newContext({ viewport: { width: 900, height: 650 } });
   try {
     await second.addCookies([{ name: 'test-session', value: 'two', url: harness.origin }]);
+    await second.addInitScript(() => localStorage.setItem('controller-center:theme', 'dark'));
     const endpoint = '/api/node-tools/nodes/node/terminal-sessions';
     await expect.poll(async () => (await (await harness.request(endpoint)).json()).sessions[0]?.status).toBe('detached');
     const other = await second.newPage();
@@ -745,6 +748,7 @@ test('可恢复终端关页后保留同一个 Shell 和输出，另一个设备�
     const output = other.locator('.xterm-rows');
     await expect(output).toContainText(`CC_PID=${pid}`);
     await expect(output).toContainText('CC_DETACHED_OUTPUT');
+    await expect(output.locator('.xterm-fg-4').getByText('CC_BLUE', { exact: true })).toHaveCSS('color', 'rgb(118, 173, 251)');
     await other.locator('.xterm-helper-textarea').focus();
     await other.keyboard.insertText(`printf 'CC_%s=%s/%s\\n' RESUMED "$$" "$CC_VALUE"`);
     await other.keyboard.press('Enter');
@@ -757,10 +761,23 @@ test('可恢复终端关页后保留同一个 Shell 和输出，另一个设备�
     await expect(takeover.getByRole('status')).toHaveText('已连接');
     await expect(other.getByRole('status')).toHaveText('另一个窗口正在操作');
     await expect(takeover.locator('.xterm-rows')).toContainText(`CC_RESUMED=${pid}/keep-me`);
-    const terminalScreen = takeover.locator('.xterm-scrollable-element');
-    await expect(terminalScreen).toHaveCSS('background-color', 'rgb(16, 19, 24)');
-    await other.evaluate(() => localStorage.setItem('controller-center:theme', 'light'));
-    await expect(terminalScreen).toHaveCSS('background-color', 'rgb(247, 249, 252)');
+    const root = takeover.locator('html');
+    await other.evaluate(() => localStorage.setItem('controller-center:appearance', JSON.stringify({ theme: 'light', terminal: 'follow' })));
+    await expect(root).toHaveAttribute('data-theme', 'light');
+    const terminalLayers = ['.terminal-page', '.node-terminal', '.xterm-viewport', '.xterm-scrollable-element'];
+    for (const selector of terminalLayers) {
+      await expect(takeover.locator(selector)).toHaveCSS('background-color', 'rgb(247, 249, 252)');
+    }
+    await other.evaluate(() => localStorage.setItem('controller-center:appearance', JSON.stringify({ theme: 'light', terminal: 'dark' })));
+    await expect(takeover.locator('.xterm-scrollable-element')).toHaveCSS('background-color', 'rgb(16, 19, 24)');
+    await expect(root).toHaveAttribute('data-theme', 'light');
+    await other.evaluate(() => localStorage.setItem('controller-center:appearance', JSON.stringify({ theme: 'dark', terminal: 'light' })));
+    await expect(root).toHaveAttribute('data-theme', 'dark');
+    for (const selector of terminalLayers) {
+      await expect(takeover.locator(selector)).toHaveCSS('background-color', 'rgb(247, 249, 252)');
+    }
+    const coloredOutput = takeover.locator('.xterm-rows .xterm-fg-4').getByText('CC_BLUE', { exact: true });
+    await expect(coloredOutput).toHaveCSS('color', 'rgb(31, 89, 185)');
     await expect(takeover.getByRole('status')).toHaveText('已连接');
     await expect(takeover.locator('.xterm-rows')).toContainText(`CC_RESUMED=${pid}/keep-me`);
     await takeover.locator('.xterm-helper-textarea').focus();
@@ -793,6 +810,7 @@ for (const mode of ['button', 'shell'] as const) {
 }
 test('终端拖选结束自动复制且清空选区与只读输出保持可用', async ({ context, page }) => {
   await page.addInitScript(() => {
+    localStorage.setItem('controller-center:theme', 'dark');
     const state = window as unknown as { terminalUnlocks: number; terminalClipboardWrites: string[] };
     state.terminalUnlocks = 0; state.terminalClipboardWrites = [];
     const keyboard = (navigator as Navigator & { keyboard: { unlock(): void } }).keyboard;
@@ -806,9 +824,9 @@ test('终端拖选结束自动复制且清空选区与只读输出保持可用',
   await expect(page.getByRole('status')).toHaveText('已连接');
   const input = page.locator('.xterm-helper-textarea');
   const marker = 'TERMINAL_SELECTION_COPY_OK';
-  await page.keyboard.insertText(`printf '%s\\n' ${marker}`); await page.keyboard.press('Enter');
-  const text = page.locator('.xterm-rows').getByText(marker, { exact: true }).last();
-  await expect(text).toBeVisible();
+  await page.keyboard.insertText(`printf '\\033[34m%s\\033[0m\\n' ${marker}`); await page.keyboard.press('Enter');
+  const text = page.locator('.xterm-rows .xterm-fg-4').getByText(marker, { exact: true }).last();
+  await expect(text).toHaveCSS('color', 'rgb(118, 173, 251)');
   await page.evaluate(() => navigator.clipboard.writeText('CLIPBOARD_SENTINEL'));
   const bounds = (await text.boundingBox())!;
   const terminalBounds = await page.locator('.node-terminal').boundingBox();
@@ -843,6 +861,12 @@ test('终端拖选结束自动复制且清空选区与只读输出保持可用',
   await expect.poll(() => page.evaluate(() => (window as unknown as { terminalUnlocks: number }).terminalUnlocks)).toBeGreaterThan(unlocks);
   await page.getByRole('button', { name: '退出全屏', exact: true }).click();
   await expect.poll(() => page.evaluate(() => document.fullscreenElement === null)).toBe(true);
+  await page.evaluate(() => {
+    const key = 'controller-center:terminal-theme';
+    localStorage.setItem(key, 'light');
+    window.dispatchEvent(new StorageEvent('storage', { key }));
+  });
+  await expect(text).toHaveCSS('color', 'rgb(31, 89, 185)');
   await page.evaluate(() => navigator.clipboard.writeText('READONLY_SENTINEL'));
   const readOnlyBounds = (await text.boundingBox())!;
   await page.mouse.dblclick(readOnlyBounds.x + readOnlyBounds.width / 2, readOnlyBounds.y + readOnlyBounds.height / 2);
