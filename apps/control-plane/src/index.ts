@@ -29,6 +29,7 @@ import { AGENT_PACKAGE_SHARED_PATH, AgentPackageDownloadLinks, agentPackageLogUr
 import { AgentMaintenance } from './agent-maintenance.js';
 import { NodeTools, NodeToolError } from "./node-tools.js";
 import { SideChats, SideChatError } from "./side-chats.js";
+import { registerKnowledgeRoutes } from "./knowledge.js";
 import { AgentConnections } from "./connections.js";
 import { NodeQuotas, QuotaRequestError } from "./node-quota.js";
 import { ControlDatabase, type AttachmentRecord, type CommandRecord, type ConversationListCursor, type ConversationRecord, type EnrollmentTokenRecord, type GlobalSettingsRecord, type MessageListCursor, type MessagePage, type WorkspaceRecord } from "./database.js";
@@ -296,6 +297,8 @@ app.addHook("onRequest", async (request, reply) => {
   if (requestHasValidAdminToken(request) || authenticatedSession(request, true)) return;
   return reply.code(401).send({ error: "登录状态已失效" });
 });
+
+registerKnowledgeRoutes(app, database);
 
 const nodeTools: NodeTools = new NodeTools(app, {
   directory: path.join(config.dataDirectory, "node-files"), sqlite: database.sqlite, connections,
@@ -1325,7 +1328,7 @@ function conversationDetail(conversation: ConversationRecord, messagePage: Messa
 
 app.get<{
   Params: { id: string };
-  Querystring: { messageLimit?: string; beforeMessage?: string };
+  Querystring: { messageLimit?: string; beforeMessage?: string; aroundMessage?: string };
 }>("/api/conversations/:id", async (request, reply) => {
   const conversation = database.getConversation(request.params.id);
   if (!conversation) return reply.code(404).send({ error: "会话不存在或已被删除" });
@@ -1336,6 +1339,14 @@ app.get<{
   const beforeMessage = decodeMessageCursor(request.query.beforeMessage);
   if (request.query.beforeMessage && !beforeMessage) {
     return reply.code(400).send({ error: "消息分页位置无效，请重新打开会话" });
+  }
+  const { aroundMessage } = request.query;
+  if (aroundMessage !== undefined) {
+    if (beforeMessage || typeof aroundMessage !== "string" || !aroundMessage || aroundMessage.length > 256) {
+      return reply.code(400).send({ error: "原消息定位参数无效" });
+    }
+    const located = database.listMessagePageAround(conversation.id, aroundMessage);
+    if (located) return conversationDetail(conversation, located);
   }
   return conversationDetail(conversation, database.listMessagePage(conversation.id, messageLimit, beforeMessage ?? undefined));
 });

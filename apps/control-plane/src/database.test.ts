@@ -55,6 +55,11 @@ describe("ControlDatabase", () => {
     expect(next?.page.data[0]?.id).toBe("reply-79");
     expect(next?.page.nextCursor?.id).toBe("reply-79");
     expect(database.listUserDialoguePage("chat", "previous", "first")).toBeNull();
+    const aroundReply = database.listMessagePageAround("chat", "reply-40");
+    expect(aroundReply?.data).toHaveLength(60);
+    expect(aroundReply?.data.slice(11, 14).map((message) => message.id)).toEqual(["reply-39", "reply-40", "reply-41"]);
+    expect(aroundReply?.nextCursor?.id).toBe("reply-28");
+    expect(database.listMessagePageAround("other-chat", "reply-40")).toBeNull();
     expect(database.listUserDialoguePage("chat", "next", "last")).toBeNull();
     const top = database.listUserDialoguePage("chat", "top");
     expect(top?.page.data).toHaveLength(60);

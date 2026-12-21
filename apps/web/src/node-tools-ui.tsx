@@ -24,6 +24,8 @@ const iconPaths = {
   info: ['M12 11v6', 'M12 7h.01'],
   check: ['m5 12 4 4L19 6'],
   back: ['M20 12H4m6-6-6 6 6 6'],
+  appearance: ['M20.2 15a8.3 8.3 0 0 1-11.3-11A8.5 8.5 0 1 0 20.2 15Z'],
+  sun: ['M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z', 'M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5'],
 } as const;
 export function ToolIcon({ name, className = '' }: { name: keyof typeof iconPaths; className?: string }) {
   return <svg className={`node-tool-icon ${className}`} width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

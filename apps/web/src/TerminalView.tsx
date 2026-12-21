@@ -1,11 +1,21 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEventHandler } from 'react';
-import type { Terminal as XtermTerminal } from '@xterm/xterm';
+import type { ITheme, Terminal as XtermTerminal } from '@xterm/xterm';
 import type { NodeToolEvent, TerminalSessionInfo } from '@controller-center/protocol';
 import { formatErrorMessage } from './api';
 import { createTerminalSession, newTerminalId, socketUrl, terminalSessionsPath } from './node-tools-api';
 import { FileConfirmDialog, ToolIcon } from './node-tools-ui';
 import { BackLayer, useBackLayer } from './back-navigation';
+import { getTheme, useTheme, type Theme } from './theme';
 import './node-tools.css';
+
+const terminalThemes: Record<Theme, ITheme> = {
+  dark: { background: '#101318', foreground: '#e6edf3' },
+  light: {
+    background: '#f7f9fc', foreground: '#1d2939', cursor: '#1d2939', cursorAccent: '#f7f9fc', selectionBackground: '#cfe0ff',
+    black: '#1d2939', red: '#a82232', green: '#086442', yellow: '#80570a', blue: '#1f59b9', magenta: '#873e99', cyan: '#146477', white: '#d6dfeb',
+    brightBlack: '#59687c', brightRed: '#bb2937', brightGreen: '#097444', brightYellow: '#886302', brightBlue: '#2464cb', brightMagenta: '#9148a0', brightCyan: '#087083', brightWhite: '#fff',
+  },
+};
 
 function clipboardFailureReason(reason: unknown, operation: 'readText' | 'writeText'): string {
   const action = operation === 'readText' ? '粘贴' : '复制';
@@ -55,6 +65,10 @@ export default function TerminalView({ nodeId, name, workspaceId, workspaceUnsup
   const [showEndConfirm, setShowEndConfirm] = useState(false);
   useBackLayer(showEndConfirm, () => setShowEndConfirm(false), BackLayer.dialog);
   const terminalInstance = useRef<XtermTerminal | null>(null); const terminalEnded = useRef(false);
+  const theme = useTheme();
+  useLayoutEffect(() => {
+    if (terminalInstance.current) terminalInstance.current.options.theme = terminalThemes[theme];
+  }, [theme]);
   const fullscreenRequestId = useRef(0);
   const copyAnchor = useRef<{ x: number; y: number } | null>(null);
   const copyToast = useRef<HTMLParagraphElement>(null);
@@ -150,7 +164,7 @@ export default function TerminalView({ nodeId, name, workspaceId, workspaceUnsup
       if (!active || terminalEnded.current || !container.current) return;
       const screen = container.current;
       const terminal = new Terminal({ cursorBlink: true, rightClickSelectsWord: false, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: 14, scrollback: 3000,
-        theme: { background: '#101318', foreground: '#e6edf3' } });
+        theme: terminalThemes[getTheme()] });
       const fit = new FitAddon(); terminal.loadAddon(fit); terminal.open(screen); fit.fit(); terminal.focus();
       terminalInstance.current = terminal;
       let socket: WebSocket | null = null;

@@ -428,9 +428,9 @@ test('直连操作显示检测与可用状态且下载随选择变为蓝色', as
     expect((await upload.getByRole('button').boundingBox())!.height).toBeLessThanOrEqual(34);
     await page.getByRole('checkbox', { name: '选择 操作样式.txt' }).check();
     await expect(button).toBeEnabled();
-    await expect(button).toHaveCSS('background-color', 'rgb(37, 99, 235)');
+    await expect(button).toHaveCSS('background-color', 'rgb(45, 97, 190)');
     const colors = await button.evaluate(element => ({ background: getComputedStyle(element).backgroundColor, text: getComputedStyle(element).color }));
-    expect(colors.background).toBe('rgb(37, 99, 235)'); expect(colors.background).not.toBe(disabledColor); expect(colors.text).toBe('rgb(255, 255, 255)');
+    expect(colors.background).toBe('rgb(45, 97, 190)'); expect(colors.background).not.toBe(disabledColor); expect(colors.text).toBe('rgb(255, 255, 255)');
     await page.getByRole('radio', { name: '中转下载', exact: true }).check();
     await expect(page.getByRole('radio', { name: '直连上传', exact: true })).toBeChecked();
     expect(await button.evaluate(element => getComputedStyle(element).backgroundColor)).toBe(colors.background);
@@ -445,7 +445,7 @@ test('直连操作显示检测与可用状态且下载随选择变为蓝色', as
     await expect(page.getByRole('radio', { name: '直连上传', exact: true })).toBeChecked();
     await expect(page.getByRole('radio', { name: '直连下载', exact: true })).toBeChecked();
     await expect(button).toBeDisabled();
-    await expect(button).toHaveCSS('background-color', 'rgb(233, 237, 243)');
+    await expect(button).toHaveCSS('background-color', 'rgb(37, 47, 63)');
     expect(created).toBe(0);
     await page.screenshot({ path: '/tmp/controller-center-file-actions-unavailable.png', fullPage: true });
   } finally { release(); await page.goto('about:blank'); }
@@ -469,7 +469,7 @@ test('文件操作清楚显示节点不支持和下载可操作状态', async ({
   await expect(download).toContainText('先从下方列表选择文件');
   await page.getByRole('checkbox', { name: '选择 中转选择.txt' }).check();
   await expect(download.getByRole('button')).toBeEnabled();
-  await expect(download.getByRole('button')).toHaveCSS('background-color', 'rgb(37, 99, 235)');
+  await expect(download.getByRole('button')).toHaveCSS('background-color', 'rgb(45, 97, 190)');
   await page.screenshot({ path: '/tmp/controller-center-file-actions-relay.png', fullPage: true });
 });
 test('直连中断只在用户确认后创建中转新任务', async ({ page }) => {
@@ -756,6 +756,12 @@ test('可恢复终端关页后保留同一个 Shell 和输出，另一个设备�
     await takeover.getByRole('button', { name: '接管输入' }).click();
     await expect(takeover.getByRole('status')).toHaveText('已连接');
     await expect(other.getByRole('status')).toHaveText('另一个窗口正在操作');
+    await expect(takeover.locator('.xterm-rows')).toContainText(`CC_RESUMED=${pid}/keep-me`);
+    const terminalScreen = takeover.locator('.xterm-scrollable-element');
+    await expect(terminalScreen).toHaveCSS('background-color', 'rgb(16, 19, 24)');
+    await other.evaluate(() => localStorage.setItem('controller-center:theme', 'light'));
+    await expect(terminalScreen).toHaveCSS('background-color', 'rgb(247, 249, 252)');
+    await expect(takeover.getByRole('status')).toHaveText('已连接');
     await expect(takeover.locator('.xterm-rows')).toContainText(`CC_RESUMED=${pid}/keep-me`);
     await takeover.locator('.xterm-helper-textarea').focus();
     await takeover.keyboard.insertText(`printf '\\033[?1049h\\033[HCC_%s\\n' ALT_SCREEN; sleep 20`);

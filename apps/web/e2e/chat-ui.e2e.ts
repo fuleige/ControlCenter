@@ -1158,7 +1158,7 @@ test("对话本地链接由当前 Agent 读取并在新标签页支持相对 TSV
     canvas: getComputedStyle(pageElement).backgroundColor,
     panel: getComputedStyle(document.querySelector(".workspace-file-content")!).backgroundColor,
   }));
-  expect(previewColors).toEqual({ canvas: "rgb(243, 246, 250)", panel: "rgb(255, 255, 255)" });
+  expect(previewColors).toEqual({ canvas: "rgb(20, 27, 38)", panel: "rgb(26, 33, 45)" });
   await preview.screenshot({ path: "/tmp/controller-center-file-preview-markdown.png", fullPage: true });
   const previewLayout = await preview.locator(".workspace-file-viewer").evaluate((element) => {
     const bounds = element.getBoundingClientRect();
@@ -1304,7 +1304,9 @@ test("对话本地链接由当前 Agent 读取并在新标签页支持相对 TSV
   });
   await expect(page.locator(".timeline .run-error")).toHaveCount(0);
   const imageClosed = imagePreview.waitForEvent("close");
-  await imagePreview.getByRole("button", { name: "关闭文件预览" }).click();
+  await imagePreview.getByRole("button", { name: "关闭文件预览" }).click({ noWaitAfter: true }).catch((error) => {
+    if (!imagePreview.isClosed()) throw error;
+  });
   await imageClosed;
 });
 
@@ -1766,6 +1768,9 @@ test("保存压缩错误关闭状态失败时保留原提示并允许重试", as
 
 test("长对话可以滚动并正确渲染代码、公式和移动布局", async ({ page, context }, testInfo) => {
   const { presenceReports, quickSearchRequests } = await mockControlCenter(page);
+  await page.route("**/api/nodes", (route) => route.fulfill({ json: {
+    data: [{ ...node, capabilities: ["terminal_pty_v1", "terminal_sessions_v1"] }],
+  } }));
   await page.goto("/");
   await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(page.url()).origin });
 
@@ -1944,8 +1949,9 @@ test("长对话可以滚动并正确渲染代码、公式和移动布局", async
     await expect(mobileToolbar).toBeVisible();
     await expect(mobileToolbar.locator("button").nth(0)).toContainText("节点1/1");
     await expect(mobileToolbar.locator("button").nth(1)).toContainText("消息");
-    await expect(mobileToolbar.locator("button").nth(2)).toContainText("搜索");
-    await expect(mobileToolbar.locator("button").nth(3)).toContainText("设置");
+    await expect(mobileToolbar.locator("button").nth(2)).toContainText("知识库");
+    await expect(mobileToolbar.locator("button").nth(3)).toContainText("搜索");
+    await expect(mobileToolbar.locator("button").nth(4)).toContainText("设置");
     await expect(mobileToolbar.locator(".node-count")).toHaveCount(0);
   }
   await expect(page.locator(".settings-version")).toContainText(`v${webVersion}`);
@@ -3173,6 +3179,58 @@ test('安装包复制权限被拒时保留手动链接且生成失败显示原�
   await expect(copy).toBeEnabled();
 });
 
+test("夜间模式默认开启，可用设置和桌面快捷按钮切换并保留选择", async ({ page }, testInfo) => {
+  await mockControlCenter(page);
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.goto("/");
+
+  const root = page.locator("html");
+  const toolbarColor = page.locator('meta[name="theme-color"]');
+  const settings = page.getByRole("dialog", { name: "设置" });
+  const openAppearance = async () => {
+    await page.locator('button[aria-label="设置"]:visible, button[title="设置"]:visible').first().click();
+    await settings.getByRole("button", { name: "外观" }).click();
+  };
+
+  await expect(root).toHaveCSS("color-scheme", "dark");
+  await expect(toolbarColor).toHaveAttribute("content", "#10151e");
+  await expect(page.locator("body")).toHaveCSS("background-color", "rgb(16, 21, 30)");
+  await expect(page.locator(".chat-pane")).toHaveCSS("background-color", "rgb(16, 21, 30)");
+
+  if (testInfo.project.name === "desktop") {
+    const footer = page.locator(".node-footer");
+    const day = footer.getByRole("button", { name: "切换到日间模式" });
+    await expect(day).toHaveAttribute("title", "切换到日间模式");
+    await day.click();
+    await expect(root).toHaveCSS("color-scheme", "light");
+    await page.reload();
+    await expect(root).toHaveCSS("color-scheme", "light");
+    await page.getByRole("button", { name: "折叠节点栏" }).click();
+    const night = footer.getByRole("button", { name: "切换到夜间模式" });
+    await expect(night).toBeVisible();
+    await night.press("Enter");
+    await expect(root).toHaveCSS("color-scheme", "dark");
+    await page.getByRole("button", { name: "展开节点栏" }).click();
+  } else {
+    await expect(page.locator(".theme-toggle")).toBeHidden();
+  }
+
+  await openAppearance();
+  await expect(settings).toHaveCSS("background-color", "rgb(26, 33, 45)");
+  await expect(settings.getByRole("radio", { name: "夜间模式" })).toBeChecked();
+
+  await settings.getByRole("radio", { name: "日间模式" }).check();
+  await expect(settings).toHaveCSS("background-color", "rgb(255, 255, 255)");
+  await expect(toolbarColor).toHaveAttribute("content", "#f4f7fb");
+  await page.reload();
+  await expect(root).toHaveCSS("color-scheme", "light");
+  await expect(page.locator("body")).toHaveCSS("background-color", "rgb(244, 247, 251)");
+  await openAppearance();
+  await expect(settings.getByRole("radio", { name: "日间模式" })).toBeChecked();
+  await settings.getByRole("radio", { name: "夜间模式" }).check();
+  await expect(root).toHaveCSS("color-scheme", "dark");
+});
+
 test("设置页在列表展示注册 Token、状态和到期倒计时", async ({ page }) => {
   const registrationToken = "cce_00000000-0000-4000-8000-000000000001.test-registration-secret-value";
   let created = false;
@@ -3763,6 +3821,148 @@ test("任务中心可多选或全部清除记录，进行中的任务不可选�
   await expect(tasks).toBeHidden();
   await navigation.getByRole("button", { name: /消息中心|任务中心/ }).click();
   await expect(tasks.getByRole("textbox", { name: "搜索全局任务" })).toHaveValue("运行中");
+});
+
+test("知识库保存和检索笔记，摘录对话后可回到来源", async ({ page }, testInfo) => {
+  const desktop = testInfo.project.name === "desktop";
+  test.skip(testInfo.project.name === "tablet", "覆盖桌面分栏和两种手机宽度");
+  const [{ default: Fastify }, { ControlDatabase }, { registerKnowledgeRoutes }] = await Promise.all([
+    import("fastify"), import("../../control-plane/src/database.js"), import("../../control-plane/src/knowledge.js"),
+  ]);
+  const database = new ControlDatabase(":memory:", { recoverRuntimeState: false });
+  const app = Fastify();
+  const releasePin = Promise.withResolvers<void>();
+  registerKnowledgeRoutes(app, database);
+  try {
+    await mockControlCenter(page, { idleConversation: true });
+    const source = { id: "knowledge-source", conversationId: conversation.id, runId: null, role: "assistant",
+      content: "# 可复用的排查步骤\n\n先检查服务状态。", revision: 1, complete: true, attachmentIds: [],
+      createdAt: new Date(Date.parse(now) - 146_500).toISOString(), updatedAt: now };
+    let movedToHistory = false;
+    const sourceLookups: string[] = [];
+    await page.route((url) => url.pathname === `/api/conversations/${conversation.id}`, (route) => {
+      const around = new URL(route.request().url()).searchParams.get("aroundMessage");
+      if (around) sourceLookups.push(around);
+      const messages = around === source.id
+        ? [...longConversationHistory.slice(0, 14), source, ...longConversationHistory.slice(14, 45)]
+        : movedToHistory ? longConversationHistory.slice(-60) : [source];
+      return route.fulfill({ json: {
+        conversation, runs: [], attachments: [], approvals: [], messages, messagePage: { hasMore: false, before: null },
+      } });
+    });
+    await page.route("**/api/knowledge/**", async (route) => {
+      const request = route.request();
+      const { pathname, search } = new URL(request.url());
+      if (desktop && request.method() === "PUT" && request.postDataJSON()?.pinned === true) await releasePin.promise;
+      const response = await app.inject({
+        method: request.method() as "GET" | "POST" | "PUT" | "DELETE", url: pathname + search,
+        payload: request.postData() ?? undefined, headers: { "Content-Type": request.headers()["content-type"] },
+      });
+      await route.fulfill({ status: response.statusCode, body: response.body, contentType: "application/json" });
+    });
+    await page.goto("/");
+    const openLibrary = page.locator(desktop ? ".node-footer" : ".mobile-toolbar").getByRole("button", { name: "知识库" });
+    const library = page.getByRole("main", { name: "知识库" });
+    const reader = library.getByRole("region", { name: "笔记内容" });
+    await openLibrary.click();
+    await expect(library.getByText("还没有笔记")).toBeVisible();
+    await library.getByRole("button", { name: "新建笔记" }).click();
+    const editor = page.getByRole("dialog", { name: "新建笔记" });
+    const body = `${"前面的记录。".repeat(42)}\n\n正文含中文检索词和 \`systemctl status\`。`;
+    await editor.getByLabel("标题").fill("排查记录");
+    await editor.getByLabel("标签").fill("维护，笔记");
+    await editor.getByLabel("正文（Markdown）").fill(body);
+    await editor.getByRole("button", { name: "保存笔记" }).click();
+    await expect(editor.getByRole("alert")).toHaveText("标签之间请用空格分隔。");
+    await editor.getByLabel("标签").fill("维护  笔记　排查");
+    await expect(editor.getByRole("status")).toHaveText("草稿已保留在此设备");
+    await page.reload();
+    await openLibrary.click();
+    await library.getByRole("button", { name: "本机草稿（1）" }).click();
+    await library.getByRole("button", { name: /排查记录/u }).click();
+    await expect(editor.getByLabel("正文（Markdown）")).toHaveValue(body);
+    await expect(editor.getByLabel("标签")).toHaveValue("维护  笔记　排查");
+    await editor.getByRole("button", { name: "预览" }).click();
+    await expect(editor.locator("code")).toHaveText("systemctl status");
+    await editor.getByRole("button", { name: "保存笔记" }).click();
+    await expect(reader.getByRole("heading", { name: "排查记录" })).toBeVisible();
+    for (const tag of ["维护", "笔记", "排查"]) await expect(reader.getByRole("button", { name: tag, exact: true })).toBeVisible();
+    const search = library.getByRole("searchbox", { name: "搜索知识库" });
+    await reader.getByRole("button", { name: "置顶", exact: true }).click();
+    if (desktop) {
+      const otherQuery = "搜索期间不存在的关键词";
+      await search.fill(otherQuery);
+      await expect(library.getByText("没有匹配的笔记")).toBeVisible();
+      const refresh = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/knowledge/notes/search", { timeout: 5_000 });
+      releasePin.resolve();
+      expect((await refresh).postDataJSON().query).toBe(otherQuery);
+      await expect(library.getByText("没有匹配的笔记")).toBeVisible();
+    }
+    await expect(reader.getByRole("button", { name: "取消置顶" })).toBeVisible();
+
+    const download = page.waitForEvent("download");
+    await reader.getByRole("button", { name: "导出 Markdown" }).click();
+    expect((await download).suggestedFilename()).toBe("排查记录.md");
+
+    await library.getByRole("button", { name: "返回笔记列表" }).click();
+    await search.fill("不存在的关键词");
+    await expect(library.getByText("没有匹配的笔记")).toBeVisible();
+    await search.fill("中文检索词 status");
+    await expect(library.locator("mark").filter({ hasText: "中文检索词" })).toBeVisible();
+    await expect(library.locator("mark").filter({ hasText: "status" })).toBeVisible();
+    await library.getByRole("combobox", { name: "按标签筛选" }).selectOption("维护");
+    await library.getByRole("button", { name: /排查记录/u }).click();
+    await expect(reader.getByRole("heading", { name: "排查记录" })).toBeVisible();
+    await reader.getByRole("button", { name: "编辑", exact: true }).click();
+    const edit = page.getByRole("dialog", { name: "编辑笔记" });
+    await expect(edit.getByLabel("标签")).toHaveValue("维护 笔记 排查");
+    await edit.getByLabel("标题").fill("更新后的排查记录");
+    await page.keyboard.press("Escape");
+    await expect(edit).toHaveCount(0);
+    await reader.getByRole("button", { name: "编辑", exact: true }).click();
+    await expect(edit.getByLabel("标题")).toHaveValue("更新后的排查记录");
+    await edit.getByRole("button", { name: "保存笔记" }).click();
+    await expect(reader.getByRole("heading", { name: "更新后的排查记录" })).toBeVisible();
+    await reader.getByRole("button", { name: "删除", exact: true }).click();
+    await page.getByRole("button", { name: "确认删除", exact: true }).click();
+    await expect(library.getByRole("button", { name: /更新后的排查记录/u })).toHaveCount(0);
+    await search.fill("");
+    await library.getByRole("combobox", { name: "按标签筛选" }).selectOption("");
+    await library.getByRole("button", { name: "返回对话", exact: true }).click();
+
+    const answer = page.locator(".timeline-agent").first();
+    if (desktop) await answer.hover();
+    await answer.getByRole("button", { name: "保存到知识库" }).click();
+    const capture = page.getByRole("dialog", { name: "保存到知识库" });
+    await expect(capture.getByLabel("正文（Markdown）")).toHaveValue(source.content);
+    await capture.getByLabel("标题").fill("对话摘录");
+    if (desktop) await page.keyboard.press("Escape");
+    else await page.evaluate(() => history.back());
+    await expect(capture).toHaveCount(0);
+    if (desktop) await answer.hover();
+    await answer.getByRole("button", { name: "保存到知识库" }).click();
+    await expect(capture.getByLabel("标题")).toHaveValue("对话摘录");
+    await capture.getByRole("button", { name: "保存笔记" }).click();
+    await expect(page.getByText("已保存到知识库", { exact: true })).toBeVisible();
+    movedToHistory = true;
+    await openLibrary.click();
+    await library.getByRole("button", { name: /对话摘录/u }).click();
+    await expect(reader.getByRole("heading", { name: "可复用的排查步骤" })).toBeVisible();
+    await reader.getByRole("button", { name: /原对话/u }).click();
+    await expect(page.locator(".chat-title strong")).toHaveText(conversation.title);
+    const highlightedSource = page.locator(".user-dialogue-highlight").getByRole("heading", { name: "可复用的排查步骤" });
+    await expect(highlightedSource).toBeInViewport();
+    expect(sourceLookups).toEqual([source.id]);
+    if (!desktop) {
+      await page.evaluate(() => history.back());
+      await expect(reader.getByRole("heading", { name: "对话摘录" })).toBeVisible();
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  } finally {
+    releasePin.resolve();
+    await app.close();
+    database.close();
+  }
 });
 
 test("节点终端菜单等待鼠标停留，滑过或滚动列表时保持收起", async ({ page }, testInfo) => {

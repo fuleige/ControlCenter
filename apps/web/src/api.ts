@@ -325,10 +325,11 @@ export async function listConversations(options: {
   };
 }
 
-export async function getConversation(id: string, options: { beforeMessage?: string; messageLimit?: number } = {}): Promise<ConversationDetail> {
+export async function getConversation(id: string, options: { beforeMessage?: string; messageLimit?: number; aroundMessage?: string } = {}): Promise<ConversationDetail> {
   const parameters = new URLSearchParams();
   if (options.beforeMessage) parameters.set("beforeMessage", options.beforeMessage);
   if (options.messageLimit) parameters.set("messageLimit", String(options.messageLimit));
+  if (options.aroundMessage) parameters.set("aroundMessage", options.aroundMessage);
   const suffix = parameters.size ? `?${parameters}` : "";
   const result = await api<ConversationDetail>(`/api/conversations/${encodeURIComponent(id)}${suffix}`);
   return {

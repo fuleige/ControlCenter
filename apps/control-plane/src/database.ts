@@ -640,6 +640,20 @@ export class ControlDatabase {
         updated_at TEXT NOT NULL,
         PRIMARY KEY (scope, scope_id, key)
       );
+      CREATE TABLE IF NOT EXISTS knowledge_notes (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        tags_json TEXT NOT NULL,
+        source_json TEXT,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        revision INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        deleted_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS knowledge_notes_order
+        ON knowledge_notes(pinned DESC, updated_at DESC, id DESC) WHERE deleted_at IS NULL;
       CREATE TABLE IF NOT EXISTS attachments (
         id TEXT PRIMARY KEY,
         conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
@@ -2061,20 +2075,28 @@ export class ControlDatabase {
     `).get(conversationId, conversationId, anchorId ?? "") as Row | undefined;
     if (!target) return null;
 
+    return { messageId: text(target, "id"), page: this.messageWindow(conversationId, target) };
+  }
+
+  listMessagePageAround(conversationId: string, messageId: string): MessagePage | null {
+    const target = this.sqlite.prepare("SELECT * FROM messages WHERE conversation_id = ? AND id = ?")
+      .get(conversationId, messageId) as Row | undefined;
+    return target ? this.messageWindow(conversationId, target) : null;
+  }
+
+  private messageWindow(conversationId: string, target: Row): MessagePage {
     const message = this.messageFromRow(target);
-    const earlier = this.listMessagePage(conversationId, 12, { createdAt: message.createdAt, roleOrder: 0, id: message.id });
+    const roleOrder = message.role === "user" ? 0 : 1;
+    const earlier = this.listMessagePage(conversationId, 12, { createdAt: message.createdAt, roleOrder, id: message.id });
     const later = this.sqlite.prepare(`
       SELECT * FROM messages
-      WHERE conversation_id = ? AND (created_at, ${messageRoleOrder}, id) > (?, 0, ?)
+      WHERE conversation_id = ? AND (created_at, ${messageRoleOrder}, id) > (?, ?, ?)
       ORDER BY created_at, ${messageRoleOrder}, id
       LIMIT ?
-    `).all(conversationId, message.createdAt, message.id, 59 - earlier.data.length) as Row[];
+    `).all(conversationId, message.createdAt, roleOrder, message.id, 59 - earlier.data.length) as Row[];
     return {
-      messageId: message.id,
-      page: {
-        data: [...earlier.data, message, ...later.map((row) => this.messageFromRow(row))],
-        nextCursor: earlier.nextCursor,
-      },
+      data: [...earlier.data, message, ...later.map((row) => this.messageFromRow(row))],
+      nextCursor: earlier.nextCursor,
     };
   }
 

@@ -4,8 +4,8 @@
   "description": "Codex 节点调度控制中心",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#f4f7fb",
-  "theme_color": "#2563eb",
+  "background_color": "#10151e",
+  "theme_color": "#10151e",
   "icons": [
     {
       "src": "/favicon.svg",

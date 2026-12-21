@@ -27,6 +27,9 @@ import { runtimeDefaults, runtimeLabel, supportsFastMode } from "./conversation-
 import { OutputSpeed } from "./OutputSpeed";
 import { RuntimeIcon } from "./RuntimeIcon";
 import { SideChatPanel } from "./SideChatPanel";
+import { setTheme, useTheme, type Theme } from "./theme";
+import { KnowledgeEditor, KnowledgePage } from "./KnowledgePage";
+import type { KnowledgeDraft } from "./knowledge-drafts";
 import { CODEX_SIDE_CHAT_CAPABILITY, TERMINAL_SESSION_CAPABILITY, type TerminalSessionView } from "@controller-center/protocol";
 import { groupNodeMachines, machineRuntimeLabels, mergeMachineWorkspaces, type MachineWorkspace, type NodeMachine } from "./node-machines";
 import { agentPackageTargetLabel, macOSPackageVerification, selectAgentPackage } from "./agent-package-ui";
@@ -128,6 +131,7 @@ import { agentUpgradeTarget, contextLevel, quotaAlert, recordConnections, unstab
 import { RefreshScheduler } from "./refresh-scheduler";
 
 type MobilePane = "nodes" | "conversations" | "chat";
+type PrimaryView = "workspace" | "tasks" | "knowledge";
 type JsonRecord = Record<string, unknown>;
 type BackgroundIssueSource = "nodes" | "conversations" | "detail" | "approvals" | "settings" | "tasks";
 
@@ -628,10 +632,11 @@ const markdownSanitizeSchema = {
 };
 
 let mermaidModulePromise: Promise<typeof import("mermaid")> | null = null;
-let mermaidConfigured = false;
+let mermaidTheme: Theme | null = null;
 let mermaidRenderSequence = 0;
 
 function MermaidDiagram({ source }: { source: string }) {
+  const theme = useTheme();
   const reactId = useId().replace(/[^a-zA-Z0-9_-]/gu, "");
   const [svg, setSvg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -643,26 +648,27 @@ function MermaidDiagram({ source }: { source: string }) {
     mermaidModulePromise ??= import("mermaid");
     void mermaidModulePromise
       .then(async ({ default: mermaid }) => {
-        if (!mermaidConfigured) {
+        if (!active) return null;
+        if (mermaidTheme !== theme) {
           mermaid.initialize({
             startOnLoad: false,
             securityLevel: "strict",
-            theme: "neutral",
+            theme: theme === "dark" ? "dark" : "neutral",
             suppressErrorRendering: true,
           });
-          mermaidConfigured = true;
+          mermaidTheme = theme;
         }
         const renderId = `cc-mermaid-${reactId}-${++mermaidRenderSequence}`;
         return mermaid.render(renderId, source);
       })
       .then((result) => {
-        if (active) setSvg(result.svg);
+        if (active && result) setSvg(result.svg);
       })
       .catch((reason) => {
         if (active) setError(reason instanceof Error ? reason.message : "Mermaid 图表渲染失败");
       });
     return () => { active = false; };
-  }, [reactId, source]);
+  }, [reactId, source, theme]);
 
   if (error) return <div className="mermaid-error"><strong>Mermaid 图表渲染失败</strong><span>{error}</span><pre>{source}</pre></div>;
   if (!svg) return <div className="mermaid-loading"><span className="loading-spinner" />正在渲染 Mermaid 图表…</div>;
@@ -1808,8 +1814,10 @@ function NodePanel({
   nodeUnreadCounts,
   unreadCount,
   taskCenterActive,
+  knowledgeActive,
   onOpenSwitcher,
   onOpenTasks,
+  onOpenKnowledge,
   onOpenSettings,
   toolWorkspace,
   onOpenTerminal,
@@ -1827,8 +1835,10 @@ function NodePanel({
   nodeUnreadCounts: Record<string, number>;
   unreadCount: number;
   taskCenterActive: boolean;
+  knowledgeActive: boolean;
   onOpenSwitcher: () => void;
   onOpenTasks: () => void;
+  onOpenKnowledge: () => void;
   onOpenSettings: () => void;
   toolWorkspace: { id: string; name: string } | null;
   onOpenTerminal: (nodeId: string, session: TerminalSessionView) => void | Promise<void>;
@@ -1840,6 +1850,8 @@ function NodePanel({
   reconnects: Record<string, number>;
   onQuota: (quota: NodeQuota) => void;
 }) {
+  const nextTheme = useTheme() === "dark" ? "light" : "dark";
+  const themeToggleLabel = nextTheme === "light" ? "切换到日间模式" : "切换到夜间模式";
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -1978,8 +1990,15 @@ function NodePanel({
       <div className="node-footer">
         <button type="button" onClick={onOpenSwitcher} title="快速切换节点或会话"><SearchIcon /><span>快速切换</span><kbd>⌘K</kbd></button>
         <button className={taskCenterActive ? "active" : ""} type="button" onClick={onOpenTasks} title="全局任务中心"><BellIcon /><span>任务中心</span>{unreadCount > 0 && <b>{unreadCount > 99 ? "99+" : unreadCount}</b>}</button>
+        <button className={knowledgeActive ? "active" : ""} type="button" onClick={onOpenKnowledge} title="知识库"
+          aria-label="知识库" aria-current={knowledgeActive ? "page" : undefined}><FilesIcon /><span>知识库</span></button>
         <button type="button" onClick={onOpenSettings} title="设置"><SettingsIcon /><span>设置</span></button>
-        <p className="agent-hint">节点凭据与 Codex / Claude Code 登录信息始终保留在本机。</p>
+        <div className="node-footer-bottom">
+          <button className="theme-toggle" type="button" aria-label={themeToggleLabel} title={themeToggleLabel} onClick={() => setTheme(nextTheme)}>
+            <ToolIcon name={nextTheme === "light" ? "sun" : "appearance"} />
+          </button>
+          <p className="agent-hint">节点凭据与 Codex / Claude Code 登录信息始终保留在本机。</p>
+        </div>
       </div>
     </aside>
   );
@@ -2290,15 +2309,17 @@ function TimelineCard({
   attachmentTime,
   onOpenAttachment,
   fileContext,
+  onSaveKnowledge,
 }: {
   entry: TimelineEntry;
   attachments: ReadonlyMap<string, AttachmentRecord>;
   attachmentTime: number;
   onOpenAttachment: (attachment: AttachmentRecord) => void;
   fileContext?: WorkspaceFileContext;
+  onSaveKnowledge?: () => void;
 }) {
   return (
-    <article className={`timeline-card timeline-${entry.kind}`} title={formatDate(entry.at)}>
+    <article className={`timeline-card timeline-${entry.kind}${onSaveKnowledge ? " with-knowledge-action" : ""}`} title={formatDate(entry.at)}>
       {entry.attachmentIds.length > 0 && <div className="message-attachments">{entry.attachmentIds.map((id) => {
         const attachment = attachments.get(id);
         return attachment && Date.parse(attachment.expiresAt) > attachmentTime
@@ -2314,6 +2335,8 @@ function TimelineCard({
       })}</div>}
       <MarkdownContent fileContext={fileContext}>{entry.content}</MarkdownContent>
       {entry.kind === "agent" && entry.outputStats && <OutputSpeed stats={entry.outputStats} complete={entry.complete ?? true} />}
+      {onSaveKnowledge && <button className="message-knowledge-action" type="button"
+        aria-label="保存到知识库" title="保存到知识库" onClick={onSaveKnowledge}><ToolIcon name="file" /></button>}
     </article>
   );
 }
@@ -3036,7 +3059,8 @@ function SettingsPanel({
   const [defaults, setDefaults] = useState<GlobalSettings>(settings);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [section, setSection] = useState<"defaults" | "workspaces" | "enrollment">("defaults");
+  const [section, setSection] = useState<"defaults" | "appearance" | "workspaces" | "enrollment">("defaults");
+  const theme = useTheme();
 
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -3070,6 +3094,7 @@ function SettingsPanel({
       <div className="settings-layout">
         <nav aria-label="设置分类">
           <button type="button" className={section === "defaults" ? "active" : ""} aria-current={section === "defaults" ? "page" : undefined} onClick={() => setSection("defaults")}><SettingsIcon /><span>对话默认值</span></button>
+          <button type="button" className={section === "appearance" ? "active" : ""} aria-current={section === "appearance" ? "page" : undefined} onClick={() => setSection("appearance")}><ToolIcon name="appearance" /><span>外观</span></button>
           <button type="button" className={section === "workspaces" ? "active" : ""} aria-current={section === "workspaces" ? "page" : undefined} onClick={() => setSection("workspaces")}><FilesIcon /><span>工作空间</span></button>
           <button type="button" className={section === "enrollment" ? "active" : ""} aria-current={section === "enrollment" ? "page" : undefined} onClick={() => setSection("enrollment")}><NodesIcon /><span>节点接入</span></button>
           <button type="button" className="settings-logout" disabled={busy} onClick={() => void logout()}><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8 3H4v14h4M12 6l4 4-4 4M7 10h9" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg><span>退出登录</span></button>
@@ -3098,7 +3123,14 @@ function SettingsPanel({
           })}
           {error && <p className="form-error">{error}</p>}
           <div className="settings-actions"><button type="button" onClick={onClose}>取消</button><button className="primary-button" disabled={busy}>{busy ? "保存中…" : "保存设置"}</button></div>
-        </form> : section === "workspaces"
+        </form> : section === "appearance" ? <section className="settings-form">
+          <div className="settings-copy"><h3>外观</h3></div>
+          <fieldset className="theme-options">
+            <legend>界面主题</legend>
+            <label><input type="radio" name="theme" checked={theme === "dark"} onChange={() => setTheme("dark")} /><span>夜间模式</span></label>
+            <label><input type="radio" name="theme" checked={theme === "light"} onChange={() => setTheme("light")} /><span>日间模式</span></label>
+          </fieldset>
+        </section> : section === "workspaces"
           ? <WorkspaceSettings nodes={nodes} initialNodeId={selectedNodeId} onChanged={onNodesChanged} />
           : <EnrollmentSettings nodes={[...nodes, ...removedRuntimes]} onNodesChanged={onNodesChanged} />}
       </div>
@@ -3557,6 +3589,8 @@ function ChatPanel({
   onLoadEarlier,
   onReturnLatest,
   onNavigateUserDialogue,
+  sourceMessageId,
+  onSourceMessageLocated,
   viewingHistoricalMessages,
   onBack,
   onNew,
@@ -3580,6 +3614,8 @@ function ChatPanel({
   onReturnLatest: () => Promise<void>;
   onNavigateUserDialogue: (direction: UserDialogueDirection, anchorMessage: string | undefined, signal: AbortSignal) =>
     Promise<{ messageId: string | null } | null>;
+  sourceMessageId: string | null;
+  onSourceMessageLocated: () => void;
   viewingHistoricalMessages: boolean;
   onBack: () => void;
   onNew: () => void;
@@ -3609,6 +3645,13 @@ function ChatPanel({
   const [messageRequestId, setMessageRequestId] = useState(newDraftRequestId);
   const [uploads, setUploads] = useState<PendingUpload[]>([]);
   const [attachmentPreview, setAttachmentPreview] = useState<AttachmentRecord | null>(null);
+  const [knowledgeDraft, setKnowledgeDraft] = useState<KnowledgeDraft | null>(null);
+  const [knowledgeSaved, setKnowledgeSaved] = useState(false);
+  useEffect(() => {
+    if (!knowledgeSaved) return;
+    const timer = window.setTimeout(() => setKnowledgeSaved(false), 2600);
+    return () => window.clearTimeout(timer);
+  }, [knowledgeSaved]);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [returningLatest, setReturningLatest] = useState(false);
@@ -3847,18 +3890,23 @@ function ChatPanel({
 
   useLayoutEffect(() => {
     const element = timelineElement.current;
-    if (!dialogueJump || !element) return;
-    if (dialogueJump.messageId) {
-      const index = timeline.findIndex((entry) => entry.id === dialogueJump.messageId);
+    const jump = dialogueJump ?? (sourceMessageId ? { messageId: sourceMessageId } : null);
+    if (!jump || !element) return;
+    if (jump.messageId) {
+      const index = timeline.findIndex((entry) => entry.id === jump.messageId);
       if (index < 0) return;
       timelineVirtualizer.scrollToIndex(index, { align: "start" });
     } else {
       element.scrollTop = 0;
     }
-    setHighlightedDialogue(dialogueJump.messageId);
+    if (!dialogueJump && sourceMessageId) {
+      dialogueAnchor.current = sourceMessageId;
+      onSourceMessageLocated();
+    }
+    setHighlightedDialogue(jump.messageId);
     setShowScrollToBottom(isTimelineAwayFromBottom(element));
     setDialogueJump(null);
-  }, [dialogueJump, timeline, timelineVirtualizer]);
+  }, [dialogueJump, onSourceMessageLocated, sourceMessageId, timeline, timelineVirtualizer]);
 
   useEffect(() => {
     followStreamingOutput.current = true;
@@ -4540,7 +4588,11 @@ function ChatPanel({
                 ref={timelineVirtualizer.measureElement}
                 style={{ transform: `translateY(${virtualRow.start}px)` }}
               >
-                <TimelineCard entry={entry} attachments={attachments} attachmentTime={attachmentTime} onOpenAttachment={setAttachmentPreview} fileContext={fileContext} />
+                <TimelineCard entry={entry} attachments={attachments} attachmentTime={attachmentTime} onOpenAttachment={setAttachmentPreview} fileContext={fileContext}
+                  onSaveKnowledge={conversation && entry.content.trim() ? () => setKnowledgeDraft({
+                    id: newDraftRequestId(), title: conversation.title.slice(0, 160), body: entry.content, tags: [], pinned: false, revision: 0,
+                    source: { conversationId: conversation.id, messageId: entry.id, title: conversation.title.slice(0, 200) },
+                  }) : undefined} />
               </div>;
             })}
           </div>}
@@ -4803,13 +4855,18 @@ function ChatPanel({
         expired={Date.parse(attachmentPreview.expiresAt) <= attachmentTime}
         onClose={() => setAttachmentPreview(null)}
       />}
+      {knowledgeDraft && <KnowledgeEditor draft={knowledgeDraft} onCancel={() => setKnowledgeDraft(null)} onSaved={() => {
+        setKnowledgeDraft(null);
+        setKnowledgeSaved(true);
+      }} renderMarkdown={(body) => <MarkdownContent>{body}</MarkdownContent>} />}
+      {knowledgeSaved && <p className="knowledge-capture-toast" role="status">已保存到知识库</p>}
     </main>
   );
 }
 
 function visibleConversationId(context: {
   selectedConversationId: string | null;
-  primaryView: "workspace" | "tasks";
+  primaryView: PrimaryView;
   overlay: "settings" | "switcher" | null;
   mobilePane: MobilePane;
 }): string | null {
@@ -4828,6 +4885,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
   const [conversationSearch, setConversationSearch] = useState("");
   const [conversationFilter, setConversationFilter] = useState<"all" | "active" | "failed">("all");
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
+  const [sourceMessageId, setSourceMessageId] = useState<string | null>(null);
   const [viewingHistoricalMessages, setViewingHistoricalMessages] = useState(false);
   const [pendingApprovals, setPendingApprovals] = useState<Approval[]>([]);
   const [settings, setSettings] = useState<GlobalSettings>({ defaultModel: null, defaultEffort: null, claudeDefaultModel: null, claudeDefaultEffort: null });
@@ -4838,7 +4896,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
   const [quickConversations, setQuickConversations] = useState<Conversation[]>([]);
   const [quickLoading, setQuickLoading] = useState(false);
   const [quickError, setQuickError] = useState<string | null>(null);
-  const [primaryView, setPrimaryView] = useState<"workspace" | "tasks">("workspace");
+  const [primaryView, setPrimaryView] = useState<PrimaryView>("workspace");
   const [overlay, setOverlay] = useState<"settings" | "switcher" | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(() => sessionStoredValue(selectedNodeStorageKey));
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(() => sessionStoredValue(selectedConversationStorageKey));
@@ -4852,14 +4910,14 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
   const [mobilePane, setMobilePane] = useState<MobilePane>(() => selectedConversationId
     ? "chat"
     : selectedNodeId ? "conversations" : "nodes");
-  // Phones: a chat opened from the message tab returns there on back.
-  const [chatOrigin, setChatOrigin] = useState<"nodes" | "tasks">("nodes");
+  const [chatOrigin, setChatOrigin] = useState<"nodes" | "tasks" | "knowledge">("nodes");
   useBackLayer(overlay !== null, () => setOverlay(null), BackLayer.overlay);
   useBackLayer(primaryView === "workspace" && (mobilePane === "nodes" || mobilePane === "conversations"), () => setMobilePane("chat"), BackLayer.panel);
-  useBackLayer(primaryView === "tasks", () => setPrimaryView("workspace"), BackLayer.view);
-  useBackLayer(primaryView === "workspace" && mobilePane === "chat" && chatOrigin === "tasks", () => {
+  useBackLayer(primaryView !== "workspace", () => setPrimaryView("workspace"), BackLayer.view);
+  useBackLayer(primaryView === "workspace" && mobilePane === "chat" && chatOrigin !== "nodes", () => {
+    if (chatOrigin === "nodes") return;
     setChatOrigin("nodes");
-    setPrimaryView("tasks");
+    setPrimaryView(chatOrigin);
   }, BackLayer.view);
   // With nothing left to close, the first back only warns; a second one within
   // two seconds leaves, because the guard is off until then.
@@ -4930,6 +4988,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
 
   const commitSelectedConversation = useCallback((conversationId: string | null) => {
     composerFocusRequested.current = false;
+    setSourceMessageId(null);
     selectedConversationIdRef.current = conversationId;
     const nodeId = selectedNodeIdRef.current;
     if (nodeId) sessionStoreValue(nodeConversationStorageKey(nodeId), conversationId);
@@ -5622,7 +5681,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
     setOverlay(null);
   }, [commitDraftRequestId, commitSelectedConversation, commitSelectedNode]);
 
-  const selectConversation = useCallback((conversation: Conversation) => {
+  const selectConversation = useCallback((conversation: Conversation, location?: { detail: ConversationDetail; messageId: string }) => {
     setChatOrigin("nodes");
     if (selectedNodeIdRef.current !== conversation.nodeId) {
       conversationSearchRef.current = "";
@@ -5633,13 +5692,17 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
       setConversations([]);
     }
     commitSelectedConversation(conversation.id);
-    composerFocusRequested.current = true;
-    setDetail(null);
+    composerFocusRequested.current = !location;
+    setDetail(location?.detail ?? null);
+    if (location) {
+      commitViewingHistoricalMessages(true);
+      setSourceMessageId(location.messageId);
+    }
     setPrimaryView("workspace");
     setMobilePane("chat");
     setOverlay(null);
     void refreshDetail();
-  }, [commitSelectedConversation, commitSelectedNode, refreshDetail]);
+  }, [commitSelectedConversation, commitSelectedNode, commitViewingHistoricalMessages, refreshDetail]);
 
   const openTerminalFromNode = useCallback(async (nodeId: string, session: TerminalSessionView) => {
     if (!session.conversationId || session.conversationTitle === null) { openNodeTerminal(nodeId, session.workspaceId, session.id); return; }
@@ -5650,6 +5713,14 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
     composerFocusRequested.current = false;
     setOpenTerminals((current) => ({ ...current, [conversation.id]: { sessionId: session.id, key: newDraftRequestId() } }));
   }, [selectConversation]);
+
+  async function openKnowledgeSource(conversationId: string, messageId: string): Promise<void> {
+    const located = await getConversation(conversationId, { aroundMessage: messageId });
+    if (presenceContextRef.current.primaryView !== "knowledge") return;
+    const found = located.messages.some((message) => message.id === messageId && (message.content.trim() || message.attachmentIds.length));
+    selectConversation(located.conversation, found ? { detail: located, messageId } : undefined);
+    setChatOrigin("knowledge");
+  }
 
   function toggleConversationTerminal(): void {
     if (!selectedConversationId) return;
@@ -5790,7 +5861,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
         <button className="connection-retry" type="button" onClick={refreshAll}>立即重试</button>
         <button className="error-notice-close" type="button" aria-label="关闭错误提示" title="关闭" onClick={dismissBackgroundIssues}>×</button>
       </div>}
-      <div className={`layout mobile-${mobilePane} ${primaryView === "tasks" ? "task-center-active" : ""} ${nodesCollapsed ? "nodes-collapsed" : ""} ${historyCollapsed ? "history-collapsed" : ""}`}>
+      <div className={`layout mobile-${mobilePane} ${primaryView === "tasks" ? "task-center-active" : ""} ${primaryView === "knowledge" ? "knowledge-active" : ""} ${nodesCollapsed ? "nodes-collapsed" : ""} ${historyCollapsed ? "history-collapsed" : ""}`}>
         <NodePanel
           nodes={nodes}
           selectedId={selectedNodeId}
@@ -5801,8 +5872,10 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
           nodeUnreadCounts={nodeUnreadCounts}
           unreadCount={unreadTaskCount}
           taskCenterActive={primaryView === "tasks"}
+          knowledgeActive={primaryView === "knowledge"}
           onOpenSwitcher={openQuickSwitcher}
           onOpenTasks={() => { setOverlay(null); setPrimaryView("tasks"); }}
+          onOpenKnowledge={() => { setOverlay(null); setPrimaryView("knowledge"); }}
           onOpenSettings={() => setOverlay("settings")}
           toolWorkspace={toolWorkspace}
           onOpenTerminal={openTerminalFromNode}
@@ -5870,7 +5943,10 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
             return result.cleared;
           }}
         />
-        {primaryView !== "tasks" && <ChatPanel
+        <KnowledgePage hidden={primaryView !== "knowledge"} makeId={newDraftRequestId}
+          onBack={() => setPrimaryView("workspace")} onOpenSource={openKnowledgeSource}
+          renderMarkdown={(body) => <MarkdownContent>{body}</MarkdownContent>} />
+        {primaryView === "workspace" && <ChatPanel
           key={selectedConversationId ? `${selectedConversationId}:${detail?.conversation.id === selectedConversationId ? "ready" : "loading"}` : `draft:${draftRequestId}`}
           detail={detail}
           node={selectedNode}
@@ -5879,6 +5955,8 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
           onLoadEarlier={loadEarlierMessages}
           onReturnLatest={returnToLatestMessages}
           onNavigateUserDialogue={navigateUserDialogue}
+          sourceMessageId={sourceMessageId}
+          onSourceMessageLocated={() => setSourceMessageId(null)}
           viewingHistoricalMessages={viewingHistoricalMessages}
           onBack={() => setMobilePane("conversations")}
           onNew={openNewConversation}
@@ -5920,6 +5998,9 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
         >
           <BellIcon /><span>消息</span>{unreadTaskCount > 0 && <b>{unreadTaskCount > 99 ? "99+" : unreadTaskCount}</b>}
         </button>
+        <button className={primaryView === "knowledge" ? "active" : ""} type="button" aria-label="知识库"
+          aria-current={primaryView === "knowledge" ? "page" : undefined}
+          onClick={() => { setOverlay(null); setPrimaryView("knowledge"); }}><FilesIcon /><span>知识库</span></button>
         <button className={overlay === "switcher" ? "active" : ""} type="button" aria-label="快速切换" onClick={openQuickSwitcher}>
           <SearchIcon /><span>搜索</span>
         </button>
