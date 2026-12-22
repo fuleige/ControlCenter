@@ -284,6 +284,7 @@ export interface TaskCenterRecord {
   conversationId: string;
   conversationTitle: string;
   runId: string | null;
+  compactionId: string | null;
   status: RunRecord["status"] | ConversationRecord["status"];
   progressLabel: string | null;
   replyPreview: string | null;
@@ -334,13 +335,14 @@ function nullableText(row: Row, key: string): string | null {
  * A node's display name. An entry nobody renamed takes its machine's Codex entry
  * name, so a Claude entry started on that machine reads as the same machine.
  */
-/** Run states the task center always shows: work in progress or waiting for the user. */
+/** Activity states the task center keeps visible, even after clearing the list. */
 const taskCenterBusyStatusSql = "'queued', 'dispatching', 'running', 'waiting_approval', 'recovering'";
+const taskCenterStatusSql = "COALESCE(p.status, r.status)";
 
 /**
- * One row per conversation the task center lists: a reminder, a busy latest run or a
- * run newer than the read cutoff (the only parameter). Clearing hides a conversation
- * until its next run, finished run or reminder. Columns: c, n, x (reminder), r (latest run).
+ * One row per conversation. A current compaction takes the place of the previous run,
+ * and a more recent run takes over after compaction. Both listing and clearing use
+ * the same activity and read-retention cutoff.
  */
 const taskCenterEntriesSql = `
   FROM conversations c
@@ -350,11 +352,24 @@ const taskCenterEntriesSql = `
     SELECT latest.id FROM runs latest WHERE latest.conversation_id = c.id
     ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
   )
+  LEFT JOIN (
+    SELECT id AS conversation_id,
+      json_extract(compaction_json, '$.id') AS id,
+      json_extract(compaction_json, '$.status') AS status,
+      json_extract(compaction_json, '$.requestedAt') AS requested_at,
+      json_extract(compaction_json, '$.startedAt') AS started_at,
+      json_extract(compaction_json, '$.finishedAt') AS finished_at,
+      json_extract(compaction_json, '$.error') AS error
+    FROM conversations WHERE json_valid(compaction_json)
+  ) p ON p.conversation_id = c.id
+    AND COALESCE(r.status, '') NOT IN (${taskCenterBusyStatusSql})
+    AND (p.status IN (${taskCenterBusyStatusSql}) OR p.requested_at >= COALESCE(r.created_at, ''))
   WHERE n.runtime_removed_at IS NULL
-    AND (x.id IS NOT NULL OR r.status IN (${taskCenterBusyStatusSql})
-    OR COALESCE(r.finished_at, r.created_at) >= ?)
-    AND (c.task_center_cleared_at IS NULL OR r.status IN (${taskCenterBusyStatusSql})
-      OR MAX(COALESCE(x.attention_at, ''), COALESCE(r.created_at, ''), COALESCE(r.finished_at, '')) > c.task_center_cleared_at)`;
+    AND (x.id IS NOT NULL OR ${taskCenterStatusSql} IN (${taskCenterBusyStatusSql})
+      OR COALESCE(p.finished_at, p.requested_at, r.finished_at, r.created_at) >= ?)
+    AND (c.task_center_cleared_at IS NULL OR ${taskCenterStatusSql} IN (${taskCenterBusyStatusSql})
+      OR MAX(COALESCE(x.attention_at, ''), COALESCE(p.requested_at, r.created_at, ''),
+        COALESCE(p.finished_at, r.finished_at, '')) > c.task_center_cleared_at)`;
 
 function nodeNameSql(alias: string): string {
   return `COALESCE(NULLIF(${alias}.display_name, ''), `
@@ -2364,26 +2379,30 @@ export class ControlDatabase {
         n.id AS node_id, ${nodeNameSql("n")} AS node_name,
         x.id AS notification_id, x.manual_unread_at,
         CASE WHEN x.id IS NOT NULL AND x.read_at IS NULL THEN 1 ELSE 0 END AS unread,
-        r.id AS run_id, COALESCE(r.status, c.status) AS status,
-        CASE WHEN r.status = 'waiting_approval' THEN (
+        CASE WHEN p.id IS NULL THEN r.id END AS run_id, p.id AS compaction_id,
+        COALESCE(${taskCenterStatusSql}, c.status) AS status,
+        CASE WHEN p.id IS NOT NULL THEN p.error WHEN r.status = 'waiting_approval' THEN (
           SELECT a.summary FROM approvals a WHERE a.conversation_id = c.id AND a.status = 'pending'
           ORDER BY a.requested_at DESC LIMIT 1
         ) ELSE COALESCE(r.error, r.progress_label, c.error) END AS progress_label,
-        COALESCE(r.finished_at, r.started_at, r.created_at, c.updated_at) AS occurred_at,
+        COALESCE(p.finished_at, p.started_at, p.requested_at, r.finished_at, r.started_at, r.created_at, c.updated_at) AS occurred_at,
         CASE WHEN x.id IS NOT NULL AND x.read_at IS NULL THEN x.attention_at
-          ELSE COALESCE(r.progress_updated_at, r.finished_at, r.started_at, r.created_at, c.updated_at) END AS attention_at,
-        (SELECT m.content FROM messages m WHERE m.conversation_id = c.id AND m.role = 'assistant'
+          ELSE COALESCE(p.finished_at, p.started_at, p.requested_at,
+            r.progress_updated_at, r.finished_at, r.started_at, r.created_at, c.updated_at) END AS attention_at,
+        CASE WHEN p.id IS NULL THEN (SELECT m.content FROM messages m WHERE m.conversation_id = c.id AND m.role = 'assistant'
           AND (r.id IS NULL OR m.run_id = r.id)
-          ORDER BY m.updated_at DESC, m.id DESC LIMIT 1) AS latest_reply
+          ORDER BY m.updated_at DESC, m.id DESC LIMIT 1) END AS latest_reply
       ${taskCenterEntriesSql}
-      ORDER BY unread DESC, attention_at DESC, c.id DESC
+      ORDER BY CASE WHEN p.status IN (${taskCenterBusyStatusSql}) THEN 1 ELSE 0 END DESC,
+        unread DESC, attention_at DESC, c.id DESC
       LIMIT ?
     `).all(readCutoff, Math.max(1, Math.min(500, Math.trunc(limit)))) as Row[];
     return rows.map((row) => ({
       id: `conversation:${text(row, "conversation_id")}`, notificationId: nullableText(row, "notification_id"),
       nodeId: text(row, "node_id"), nodeName: text(row, "node_name"),
       conversationId: text(row, "conversation_id"), conversationTitle: text(row, "conversation_title"),
-      runId: nullableText(row, "run_id"), status: text(row, "status") as TaskCenterRecord["status"],
+      runId: nullableText(row, "run_id"), compactionId: nullableText(row, "compaction_id"),
+      status: text(row, "status") as TaskCenterRecord["status"],
       progressLabel: nullableText(row, "progress_label"), replyPreview: notificationPreview(nullableText(row, "latest_reply")),
       unread: Number(row.unread) === 1, manualUnread: row.manual_unread_at !== null,
       manualUnreadAt: nullableText(row, "manual_unread_at"),
@@ -2405,7 +2424,7 @@ export class ControlDatabase {
       const rows = this.sqlite.prepare(`
         SELECT c.id
         ${taskCenterEntriesSql}
-          AND COALESCE(r.status, '') NOT IN (${taskCenterBusyStatusSql})
+          AND COALESCE(${taskCenterStatusSql}, '') NOT IN (${taskCenterBusyStatusSql})
           AND (? IS NULL OR c.id IN (SELECT value FROM json_each(?)))
       `).all(readCutoff, conversationIds ? 1 : null, JSON.stringify(conversationIds ?? [])) as Row[];
       const cleared = rows.map((row) => text(row, "id"));

@@ -124,6 +124,34 @@ describe("conversation attention", () => {
     expect(database.getConversation("quiet")).not.toBeNull();
   });
 
+  it("projects compaction into the same task row and keeps it visible until it finishes", () => {
+    const { database } = fixture();
+    const cutoff = "2026-01-01T00:00:00.000Z";
+    const requestedAt = "2026-09-30T03:00:00.000Z";
+    const finishedAt = "2026-09-30T03:01:00.000Z";
+    const list = () => database.listTaskCenter(200, cutoff);
+    conversation(database, "chat");
+    run(database, "previous", "chat", "completed");
+    expect(list()).toMatchObject([{ id: "conversation:chat", runId: "previous", compactionId: null, status: "completed" }]);
+    expect(database.clearTaskCenter(["chat"], later, cutoff).cleared).toEqual(["chat"]);
+    expect(list()).toEqual([]);
+
+    database.createConversationCompaction("chat", "compact-1", requestedAt);
+    expect(list()).toMatchObject([{ id: "conversation:chat", runId: null, compactionId: "compact-1", status: "queued", unread: false }]);
+    const payload = { type: "conversation.compaction", conversationId: "chat", threadId: "chat", compactionId: "compact-1" } as const;
+    database.updateConversationCompaction("node", { ...payload, status: "running", occurredAt: requestedAt });
+    expect(database.clearTaskCenter(null, requestedAt, cutoff).cleared).toEqual([]);
+    expect(list()).toMatchObject([{ status: "running", replyPreview: null, occurredAt: requestedAt }]);
+    database.updateConversationCompaction("node", { ...payload, status: "completed", occurredAt: finishedAt });
+    expect(list()).toMatchObject([{ status: "completed", compactionId: "compact-1", occurredAt: finishedAt, unread: false }]);
+    expect(database.clearTaskCenter(["chat"], finishedAt, cutoff).cleared).toEqual(["chat"]);
+    expect(list()).toEqual([]);
+
+    run(database, "next", "chat", "completed", "2026-09-30T04:00:00.000Z");
+    expect(list()).toMatchObject([{ runId: "next", compactionId: null, status: "completed" }]);
+    expect(database.unreadConversationCounts().unreadCount).toBe(0);
+  });
+
   it("restores old or missing reminders and keeps manual unread through cleanup until read", () => {
     const { database } = fixture();
     const ancient = "2026-01-01T00:00:00.000Z";

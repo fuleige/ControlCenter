@@ -1,6 +1,6 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
-import { CODEX_SIDE_CHAT_CAPABILITY, type AgentMaintenanceJob, type SideChatView } from "@controller-center/protocol";
+import { CODEX_SIDE_CHAT_CAPABILITY, type AgentMaintenanceJob, type ConversationCompaction, type SideChatView } from "@controller-center/protocol";
 
 const webVersion = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
 const now = "2026-09-10T00:00:00.000Z";
@@ -173,7 +173,7 @@ async function mockControlCenter(page: Page, options: {
     lastOpenedAt: string;
   }> = [];
   let workspaceFileHistoryClock = 0;
-  let compactionState: Record<string, unknown> | null = null;
+  let compactionState: ConversationCompaction | null = null;
   const conversationResponse = () => ({
     ...conversation,
     latestRunStatus: options.idleConversation ? "completed" : conversation.latestRunStatus,
@@ -466,10 +466,11 @@ async function mockControlCenter(page: Page, options: {
           nodeName: node.name,
           conversationId: conversation.id,
           conversationTitle: conversation.title,
-          runId: run.id,
-          status: "completed",
-          progressLabel: "任务已完成",
-          replyPreview: "这是最新回复的摘要，点击后可以直接返回对应会话。",
+          runId: compactionState ? null : run.id,
+          compactionId: compactionState?.id ?? null,
+          status: compactionState?.status ?? "completed",
+          progressLabel: compactionState ? compactionState.error : "任务已完成",
+          replyPreview: compactionState ? null : "这是最新回复的摘要，点击后可以直接返回对应会话。",
           unread: true,
           occurredAt: now,
         }],
@@ -486,6 +487,11 @@ async function mockControlCenter(page: Page, options: {
   });
   return {
     presenceReports, quickSearchRequests, compactRequests, compactionDismissRequests, workspaceFileRequests,
+    completeCompaction: () => {
+      if (!compactionState) throw new Error("No compaction request to complete");
+      compactionState = { ...compactionState, status: "completed", afterContextTokens: 80_000, finishedAt: new Date().toISOString() };
+      return compactionState.id;
+    },
     failCompaction: (error: string) => {
       if (!compactionState) throw new Error("No compaction request to fail");
       compactionState = { ...compactionState, status: "failed", error, finishedAt: now };
@@ -1680,11 +1686,21 @@ test("节点进入新会话时默认展开历史且恢复会话后保持原有�
   }
 });
 
-test("手动压缩上下文需要确认并在执行期间锁定输入", async ({ page }) => {
-  const { compactRequests } = await mockControlCenter(page, { idleConversation: true });
+test("手动压缩显示会话状态，计入任务中心并在完成后恢复输入", async ({ page }, testInfo) => {
+  const emitUpdate = await mockUiStream(page);
+  const { compactRequests, completeCompaction } = await mockControlCenter(page, { idleConversation: true });
+  let activeRuns = 0;
+  await page.route("**/api/nodes", (route) => route.fulfill({ json: { data: [{ ...node, activeRuns }] } }));
+  const deferred = Promise.withResolvers<void>();
+  await page.route(`**/api/conversations/${conversation.id}/compact`, async (route) => {
+    await deferred.promise;
+    await route.fallback();
+  });
   await page.goto("/");
 
   const compactButton = page.getByRole("button", { name: "压缩", exact: true });
+  const nodeLoad = page.locator(".node-load");
+  await expect(nodeLoad).toHaveText("0/3");
   await expect(compactButton).toBeEnabled();
   await compactButton.click();
   const dialog = page.getByRole("dialog", { name: "压缩当前会话？" });
@@ -1696,11 +1712,49 @@ test("手动压缩上下文需要确认并在执行期间锁定输入", async ({
 
   await compactButton.click();
   await dialog.getByRole("button", { name: "确认压缩" }).click();
+  const status = page.getByRole("status", { name: "当前压缩状态" });
+  try {
+    await expect(dialog).toBeHidden();
+    await expect(status).toContainText("正在提交压缩");
+    await expect(page.locator(".composer textarea")).toBeDisabled();
+  } finally {
+    deferred.resolve();
+  }
   await expect.poll(() => compactRequests.length).toBe(1);
   expect(compactRequests[0]?.clientRequestId).toBeTruthy();
+  await expect(status).toContainText("正在压缩上下文");
+  await expect(nodeLoad).toHaveText("1/3");
+  activeRuns = 1;
+  await emitUpdate("node.updated", node.id);
+  await expect(nodeLoad).toHaveText("2/3");
   await expect(page.getByRole("button", { name: "正在压缩" })).toBeDisabled();
   await expect(page.locator(".composer textarea")).toBeDisabled();
   await expect(page.locator(".composer textarea")).toHaveAttribute("placeholder", "正在压缩上下文…");
+
+  const openTasks = testInfo.project.name === "desktop"
+    ? page.locator(".node-footer").getByRole("button", { name: /任务中心/u })
+    : page.locator(".mobile-toolbar").getByRole("button", { name: "消息中心" });
+  await openTasks.click();
+  const tasks = page.getByRole("main", { name: "全局任务中心" });
+  const task = tasks.getByRole("button", { name: new RegExp(conversation.title, "u") });
+  await tasks.getByRole("button", { name: "进行中", exact: true }).click();
+  await expect(task).toContainText("正在压缩上下文");
+  await expect(tasks.getByRole("region", { name: "任务概览" }).locator("strong").first()).toHaveText("1");
+  await expect(tasks.getByRole("button", { name: "全部清除" })).toBeDisabled();
+  await task.click();
+  await expect(status).toContainText("正在压缩上下文");
+
+  await openTasks.click();
+  await tasks.getByRole("button", { name: "全部", exact: true }).click();
+  await emitUpdate("conversation.compaction", completeCompaction());
+  await expect(task).toContainText("上下文已压缩");
+  await expect(tasks.getByRole("region", { name: "任务概览" }).locator("strong").first()).toHaveText("0");
+  await expect(nodeLoad).toHaveText("1/3");
+  activeRuns = 0;
+  await emitUpdate("node.updated", node.id);
+  await expect(nodeLoad).toHaveText("0/3");
+  await task.click();
+  await expect(page.locator(".composer textarea")).toBeEnabled();
 });
 
 test("压缩错误关闭后刷新和切换会话不重现，新一次失败仍可关闭", async ({ page }) => {

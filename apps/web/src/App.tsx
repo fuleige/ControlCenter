@@ -251,6 +251,45 @@ function compactTokenCount(value: number | null | undefined): string {
   return `${(value / 1_000_000).toFixed(value < 10_000_000 ? 1 : 0)}m`;
 }
 
+const activeCompactionStatuses = new Set<ConversationCompaction["status"]>(["queued", "dispatching", "running", "recovering"]);
+const compactionStatusText: Partial<Record<TaskCenterEntry["status"], string>> = {
+  queued: "等待节点压缩",
+  dispatching: "正在启动压缩…",
+  running: "正在压缩上下文…",
+  recovering: "正在恢复压缩状态…",
+  completed: "上下文已压缩",
+  failed: "上下文压缩失败",
+};
+
+function CompactionStatusBar({ compaction, submitting }: {
+  compaction: ConversationCompaction | null;
+  submitting: boolean;
+}) {
+  const [expiredId, setExpiredId] = useState<string | null>(null);
+  const completedId = compaction?.status === "completed" ? compaction.id : null;
+  const finishedAt = compaction?.finishedAt;
+  const completionDeadline = finishedAt ? Date.parse(finishedAt) + 4_000 : 0;
+  useEffect(() => {
+    if (!completedId || completionDeadline <= Date.now()) return;
+    const timer = window.setTimeout(() => setExpiredId(completedId), completionDeadline - Date.now());
+    return () => window.clearTimeout(timer);
+  }, [completedId, completionDeadline]);
+
+  const active = submitting || Boolean(compaction && activeCompactionStatuses.has(compaction.status));
+  const showCompletion = completedId && expiredId !== completedId && completionDeadline > Date.now();
+  if (!active && !showCompletion) return null;
+  const status = submitting ? "dispatching" : compaction?.status ?? "queued";
+  return <section className="run-float compaction-status" role="status" aria-label="当前压缩状态">
+    <div className="run-float-detail">
+      <strong className={`stream-state stream-state-${status}`}>
+        {active && <i aria-hidden="true" />}{submitting ? "正在提交压缩…" : compactionStatusText[status]}
+      </strong>
+      {status === "completed" && compaction?.beforeContextTokens != null && compaction.afterContextTokens != null
+        && <span>{compactTokenCount(compaction.beforeContextTokens)} → {compactTokenCount(compaction.afterContextTokens)} Token</span>}
+    </div>
+  </section>;
+}
+
 function ConversationUsageBar({
   usage,
   draft,
@@ -271,7 +310,7 @@ function ConversationUsageBar({
   const context = usage && contextWindow ? contextLevel(usage.contextTokens, contextWindow) : null;
   const contextPercent = context?.percent ?? null;
   const exact = (value: number | null | undefined) => value === null || value === undefined ? "尚未获取" : `${value.toLocaleString("zh-CN")} Token`;
-  const active = Boolean(compaction && ["queued", "dispatching", "running", "recovering"].includes(compaction.status));
+  const active = Boolean(compaction && activeCompactionStatuses.has(compaction.status));
   const label = compaction?.status === "queued"
     ? "等待节点"
     : compaction?.status === "dispatching"
@@ -1804,6 +1843,8 @@ function quotaAlertText(alert: QuotaAlert): string {
   return `额度${alert.level === "critical" ? "即将用尽" : "偏高"}：${alert.meter.label}已用 ${Math.round(alert.meter.percent)}%${resets}（${relativeTime(alert.succeededAt)}查询的结果，点击查看或刷新）`;
 }
 
+const activeTaskStatuses = new Set(["queued", "dispatching", "running", "recovering"]);
+
 function NodePanel({
   nodes,
   selectedId,
@@ -1812,6 +1853,7 @@ function NodePanel({
   collapsed,
   onToggleCollapsed,
   nodeUnreadCounts,
+  nodeCompactionCounts,
   unreadCount,
   taskCenterActive,
   knowledgeActive,
@@ -1833,6 +1875,7 @@ function NodePanel({
   collapsed: boolean;
   onToggleCollapsed: () => void;
   nodeUnreadCounts: Record<string, number>;
+  nodeCompactionCounts: ReadonlyMap<string, number>;
   unreadCount: number;
   taskCenterActive: boolean;
   knowledgeActive: boolean;
@@ -1905,6 +1948,7 @@ function NodePanel({
       <div className="node-list">
         {nodes.map((node) => {
           const nodeAttention = nodeUnreadCounts[node.id] ?? 0;
+          const compactions = nodeCompactionCounts.get(node.id) ?? 0;
           return (
           <div className={`node-entry ${selectedId === node.id ? "node-entry-with-tools" : ""}`} key={node.id}>
             <div className="node-row">
@@ -1926,7 +1970,9 @@ function NodePanel({
                     {node.accessMode !== "revoked" && agentUpgradeTarget(node.agentVersion) && <em className="node-upgrade-badge" role="img" aria-label="可升级" title={`可升级：Agent v${node.agentVersion} → v${agentUpgradeTarget(node.agentVersion)}；在“设置 → 节点接入”下载对应系统的安装包`}>↑</em>}
                   </small>
                 </span>
-                <span className="node-load">{node.activeRuns}/{node.maxConcurrentRuns}</span>
+                <span className="node-load" title={`常规任务 ${node.activeRuns}/${node.maxConcurrentRuns} · 进行中的压缩 ${compactions}`}>
+                  {node.activeRuns + compactions}/{node.maxConcurrentRuns}
+                </span>
                 {nodeAttention > 0 && <span className="node-unread-badge" aria-label={`${nodeAttention} 个未读会话`}>{nodeAttention > 9 ? "9+" : nodeAttention}</span>}
               </button>
               <div className="node-row-actions">
@@ -3314,13 +3360,13 @@ function TaskCenterPage({ hidden, entries, nodes, unreadCount, policy, onBack, o
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [workspaceConflict, setWorkspaceConflict] = useState<{ entry: TaskCenterEntry; detail: string } | null>(null);
-  const activeCount = entries.filter((entry) => ["queued", "dispatching", "running", "recovering"].includes(entry.status)).length;
+  const activeCount = entries.filter((entry) => activeTaskStatuses.has(entry.status)).length;
   const attentionCount = entries.filter((entry) => ["waiting_approval", "waiting_user"].includes(entry.status)).length;
   const keyword = query.trim().toLocaleLowerCase();
   const visible = entries.filter((entry) => (nodeId === "all" || entry.nodeId === nodeId)
     && (!keyword || `${entry.conversationTitle} ${entry.nodeName}`.toLocaleLowerCase().includes(keyword))
     && (filter === "all"
-      || filter === "active" && ["queued", "dispatching", "running", "recovering"].includes(entry.status)
+      || filter === "active" && activeTaskStatuses.has(entry.status)
       || filter === "attention" && (entry.unread || ["failed", "waiting_approval", "waiting_user"].includes(entry.status))
       || filter === "completed" && entry.status === "completed"));
 
@@ -3456,8 +3502,10 @@ function TaskCenterPage({ hidden, entries, nodes, unreadCount, policy, onBack, o
             <i className={`task-state-dot task-state-${entry.status}`} />
             <span className="task-center-main">
               <strong>{entry.conversationTitle}</strong>
-              <span className="task-reply-preview">{entry.replyPreview ? replyPreviewLabel(entry.replyPreview, nodes.find((candidate) => candidate.id === entry.nodeId)) : entry.progressLabel ?? statusText[entry.status] ?? entry.status}</span>
-              <small>{entry.nodeName} · {entry.manualUnread ? "待回看 · " : ""}{entry.progressLabel ?? statusText[entry.status] ?? entry.status}</small>
+              <span className="task-reply-preview">{entry.compactionId
+                ? entry.progressLabel ?? compactionStatusText[entry.status]
+                : entry.replyPreview ? replyPreviewLabel(entry.replyPreview, nodes.find((candidate) => candidate.id === entry.nodeId)) : entry.progressLabel ?? statusText[entry.status] ?? entry.status}</span>
+              <small>{entry.nodeName} · {entry.manualUnread ? "待回看 · " : ""}{entry.compactionId ? "上下文压缩" : entry.progressLabel ?? statusText[entry.status] ?? entry.status}</small>
             </span>
             <span className="task-center-side"><StatusBadge status={entry.status} /><time title={`${entry.runId ? "任务时间" : "会话活动时间"}：${new Date(entry.occurredAt).toLocaleString()}`}>{entry.manualUnread ? "标记于 " : ""}{relativeTime(entry.manualUnreadAt ?? entry.occurredAt)}</time></span>
           </button>
@@ -3628,6 +3676,7 @@ function ChatPanel({
   node,
   pendingApprovals,
   onRefresh,
+  onCompactionAccepted,
   onLoadEarlier,
   onReturnLatest,
   onNavigateUserDialogue,
@@ -3652,6 +3701,7 @@ function ChatPanel({
   node: NodeRecord | null;
   pendingApprovals: Approval[];
   onRefresh: () => void;
+  onCompactionAccepted: (conversationId: string, compaction: ConversationCompaction) => void;
   onLoadEarlier: () => Promise<void>;
   onReturnLatest: () => Promise<void>;
   onNavigateUserDialogue: (direction: UserDialogueDirection, anchorMessage: string | undefined, signal: AbortSignal) =>
@@ -3748,7 +3798,7 @@ function ChatPanel({
   }, [attachments, attachmentClock]);
   const activeRun = detail?.runs.findLast((run) => ["queued", "dispatching", "running", "waiting_approval", "recovering"].includes(run.status));
   const compaction = detail?.conversation.compaction ?? null;
-  const compactionActive = Boolean(compaction && ["queued", "dispatching", "running", "recovering"].includes(compaction.status));
+  const compactionActive = compactSubmitting || Boolean(compaction && activeCompactionStatuses.has(compaction.status));
   const latestContextError = detail?.runs.findLast((run) => run.errorCode === "context_window_exceeded");
   const contextUsage = detail?.conversation.tokenUsage ?? null;
   const contextNearlyFull = Boolean(contextUsage?.modelContextWindow
@@ -4442,15 +4492,15 @@ function ChatPanel({
 
   async function confirmCompaction(): Promise<void> {
     if (!detail || compactSubmitting) return;
+    const conversationId = detail.conversation.id;
     setCompactSubmitting(true);
+    setShowCompactConfirm(false);
     setError(null);
     try {
-      await compactConversation(detail.conversation.id, compactionRequestId);
-      onRefresh();
+      onCompactionAccepted(conversationId, await compactConversation(conversationId, compactionRequestId));
     } catch (reason) {
       setError(formatErrorMessage(reason, "压缩上下文"));
     } finally {
-      setShowCompactConfirm(false);
       setCompactSubmitting(false);
     }
   }
@@ -4712,7 +4762,7 @@ function ChatPanel({
         </div>}
       </div>
       <div className="run-dock">
-        {activeRun && (
+        {activeRun ? (
           <section className={`run-float ${attentionStatuses.has(activeRun.status) ? "run-float-attention" : ""}`} aria-live="polite" aria-label="当前任务状态">
             <div className="run-float-detail">
               <strong className={`stream-state stream-state-${activeRun.status}`}><i aria-hidden="true" />{activeStateText}</strong>
@@ -4729,14 +4779,14 @@ function ChatPanel({
               {activeRun.remoteTurnId ? "中止本轮" : "准备中…"}
             </button>
           </section>
-        )}
+        ) : <CompactionStatusBar compaction={compaction} submitting={compactSubmitting} />}
       </div>
       <form className="composer" onSubmit={submit} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); addFiles([...event.dataTransfer.files]); }}>
         <ConversationUsageBar
           usage={conversation?.tokenUsage ?? null}
           draft={isDraft}
           compaction={compaction}
-          disabled={busy || Boolean(activeRun) || node.status !== "online" || conversation?.status !== "ready"}
+          disabled={busy || Boolean(activeRun) || compactSubmitting || node.status !== "online" || conversation?.status !== "ready"}
           recommended={compactRecommended || contextNearlyFull}
           onRequestCompact={requestCompaction}
         />
@@ -5619,7 +5669,9 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
           schedule("nodes", () => void refreshNodes(), 400);
         } else if (data.type.startsWith("conversation.")) {
           schedule("conversations", refreshConversationList, 400);
-          if (data.type === "conversation.updated" || data.type === "conversation.deleted") schedule("tasks", () => void refreshTasks(), 400);
+          if (["conversation.updated", "conversation.deleted", "conversation.compaction"].includes(data.type)) {
+            schedule("tasks", () => void refreshTasks(), 400);
+          }
           if (selectedConversationAffected) schedule("detail", () => void refreshDetail(), 400);
         } else if (data.type.startsWith("usage.")) {
           if (selectedConversationAffected) schedule("detail", () => void refreshDetail(), 400);
@@ -5875,6 +5927,20 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
     void refreshConversations({ mode: "replace" });
   }
 
+  function compactionAccepted(conversationId: string, compaction: ConversationCompaction): void {
+    if (selectedConversationIdRef.current === conversationId) {
+      conversationDetailAppliedRef.current = conversationDetailRequestRef.current;
+      setDetail((current) => {
+        if (current?.conversation.id !== conversationId) return current;
+        const reported = current.conversation.compaction;
+        if (reported && (reported.id === compaction.id || reported.requestedAt > compaction.requestedAt)) return current;
+        return { ...current, conversation: { ...current.conversation, compaction } };
+      });
+      void refreshDetail();
+    }
+    void refreshTasks();
+  }
+
   function openTask(entry: TaskCenterEntry): void {
     const node = nodes.find((candidate) => candidate.id === entry.nodeId);
     if (node && selectedNodeIdRef.current !== node.id) {
@@ -5895,6 +5961,15 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
   }
 
   const onlineNodeCount = nodes.filter((node) => node.status === "online").length;
+  const nodeCompactionCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const entry of taskEntries) {
+      if (entry.compactionId && activeTaskStatuses.has(entry.status)) {
+        counts.set(entry.nodeId, (counts.get(entry.nodeId) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [taskEntries]);
 
   return (
     <div className="app-root">
@@ -5912,6 +5987,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
           collapsed={nodesCollapsed}
           onToggleCollapsed={() => setNodesCollapsed((current) => !current)}
           nodeUnreadCounts={nodeUnreadCounts}
+          nodeCompactionCounts={nodeCompactionCounts}
           unreadCount={unreadTaskCount}
           taskCenterActive={primaryView === "tasks"}
           knowledgeActive={primaryView === "knowledge"}
@@ -5994,6 +6070,7 @@ function AuthenticatedApp({ onLogout }: { onLogout: () => Promise<void> | void }
           node={selectedNode}
           pendingApprovals={pendingApprovals}
           onRefresh={refreshAll}
+          onCompactionAccepted={compactionAccepted}
           onLoadEarlier={loadEarlierMessages}
           onReturnLatest={returnToLatestMessages}
           onNavigateUserDialogue={navigateUserDialogue}

@@ -304,6 +304,7 @@ export interface TaskCenterEntry {
   conversationId: string;
   conversationTitle: string;
   runId: string | null;
+  compactionId?: string | null;
   status: Run["status"] | "waiting_user" | Conversation["status"];
   progressLabel: string | null;
   replyPreview: string | null;
