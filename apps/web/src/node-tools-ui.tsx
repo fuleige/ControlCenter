@@ -22,6 +22,7 @@ const iconPaths = {
   open: ['M14 4h6v6m0-6-9 9', 'M10 5H5v14h14v-5'],
   collapse: ['M3 8h5V3M21 8h-5V3M16 21v-5h5M8 21v-5H3'],
   info: ['M12 11v6', 'M12 7h.01'],
+  warning: ['M12 3 2 21h20Z', 'M12 9v5m0 3h.01'],
   check: ['m5 12 4 4L19 6'],
   back: ['M20 12H4m6-6-6 6 6 6'],
   appearance: ['M20.2 15a8.3 8.3 0 0 1-11.3-11A8.5 8.5 0 1 0 20.2 15Z'],
@@ -45,12 +46,14 @@ export function progressBytes(task: NodeFileTaskView): number {
 export interface TransferRow {
   key: string; name: string; direction: 'upload' | 'download'; size: number; controller: AbortController;
   message: string; error: string; requested: boolean; task?: NodeFileTaskView;
+  saveToFile?: boolean; saving?: boolean; browserSaved?: boolean;
   transport?: NodeFileTransport; directFailure?: boolean; retrying?: boolean;
   queuedAt: number; startedAt?: number; finishedAt?: number; progressAt?: number; speed?: number;
   measurement?: { at: number; offset: number; phase: NodeFileTaskView['phase'] };
 }
 const ended = new Set(['completed', 'failed', 'cancelled']);
-export const transferFinished = (row: TransferRow) => !row.retrying && Boolean(row.error || row.message === '已取消' || ended.has(row.task?.status || ''));
+export const transferFinished = (row: TransferRow) => !row.retrying
+  && Boolean(row.error || row.message === '已取消' || row.browserSaved || ended.has(row.task?.status || ''));
 
 export function FileConfirmDialog({ title, onCancel, children, actions, pending = false, className, titleIcon }: {
   title: string; onCancel: () => void; children: ReactNode; actions: ReactNode; pending?: boolean; className?: string; titleIcon?: keyof typeof iconPaths;
@@ -148,51 +151,72 @@ function CopyTaskId({ id }: { id: string }) {
     void navigator.clipboard.writeText(id).then(() => setMessage('已复制')).catch(() => setMessage('请选中编号复制'));
   }}>{message}</button>;
 }
-export function TransferPanel({ rows, onCancel, onDownload, onRetry, onClearFinished }: {
+export function TransferPanel({ rows, onCancel, onDownload, onConfirmSaved, onLocate, onRetry, onClearFinished }: {
   rows: TransferRow[]; onCancel: (row: TransferRow) => void; onDownload: (key: string, id: string) => void;
+  onConfirmSaved: (key: string) => void; onLocate: (path: string) => void;
   onRetry?: (row: TransferRow, transport: NodeFileTransport) => void;
   onClearFinished?: () => void;
 }) {
-  const active = rows.filter((row) => row.retrying || (!row.error && row.message !== '已取消' && !ended.has(row.task?.status || '') && (row.task?.status !== 'ready' || row.task.transport === 'direct')));
+  const pending = rows.filter(row => !transferFinished(row));
+  const transferring = pending.some(row => row.task?.status !== 'ready' || row.saveToFile);
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
-    if (!active.length) return;
+    if (!transferring) return;
+    setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [active.length]);
+  }, [transferring]);
   return <aside className="node-file-transfer-panel" aria-label="传输面板">
-    <header className="node-panel-heading"><div><h2>传输</h2><span>{active.length ? `${active.length} 项待完成` : rows.length ? `${rows.length} 项记录` : '本页任务'}</span></div>
-      <div className="node-transfer-header-actions">{active.length > 0 && <span className="node-transfer-live-dot" aria-hidden="true" />}{onClearFinished && rows.some(transferFinished) && <button type="button" className="node-tool-text-button" onClick={onClearFinished}>清理已结束</button>}</div></header>
+    <header className="node-panel-heading"><div><h2>传输</h2><span>{pending.length ? `${pending.length} 项待完成` : rows.length ? `${rows.length} 项记录` : '本页任务'}</span></div>
+      <div className="node-transfer-header-actions">{transferring && <span className="node-transfer-live-dot" aria-hidden="true" />}{onClearFinished && rows.some(transferFinished) && <button type="button" className="node-tool-text-button" onClick={onClearFinished}>清理已结束</button>}</div></header>
     <div className="node-file-transfers-list">
       {!rows.length ? <div className="node-transfers-empty"><span><ToolIcon name="upload" /></span><strong>还没有传输任务</strong><p>上传文件，或选择节点文件后下载。</p><small>进度和结果会显示在这里</small></div> : rows.map((row) => {
         const task = row.task; const size = task?.size ?? row.size;
         const bytes = task ? progressBytes(task) : 0;
         const finished = row.finishedAt || now;
-        const percent = size ? Math.min(100, Math.floor(bytes / size * 100)) : task && (task.status === 'ready' || task.status === 'completed') ? 100 : 0;
         const failed = Boolean(row.error || task?.status === 'failed');
         const cancelled = row.message === '已取消' || task?.status === 'cancelled';
-        const ready = task?.status === 'ready'; const localPending = ready && task.transport === 'direct'; const completed = task?.status === 'completed';
-        const queued = !row.startedAt && !failed && !cancelled;
-        const badge = row.retrying ? '重新准备中' : failed ? '失败' : cancelled ? '已取消' : completed ? '已完成' : localPending ? '保存中' : ready ? row.requested ? '浏览器下载' : '等待保存' : queued ? '排队中' : task?.phase === 'verifying' ? '校验中' : row.direction === 'download' ? task?.transport === 'direct' ? '下载中' : '准备中' : '上传中';
-        const waiting = !failed && !cancelled && !ready && !completed && row.startedAt && now - (row.progressAt || row.startedAt) > 15_000;
-        return <article className="node-transfer-card" key={row.key} data-state={failed ? 'failed' : cancelled ? 'cancelled' : (ready && !localPending) || completed ? 'done' : 'active'}>
+        const ready = task?.status === 'ready';
+        const browserDownload = ready && !row.saveToFile;
+        const completed = Boolean(row.browserSaved || task?.status === 'completed');
+        const queued = !row.startedAt && !transferFinished(row);
+        const working = !transferFinished(row) && !browserDownload && !queued;
+        const indeterminate = working && (row.retrying || row.saving || !task || bytes === 0 || bytes >= size
+          || ready || task.status === 'verifying' || task.status === 'committing');
+        const percent = completed ? 100 : size ? Math.min(100, Math.floor(bytes / size * 100)) : 0;
+        const state = failed ? 'failed' : cancelled ? 'cancelled' : completed ? 'done' : browserDownload ? 'pending' : 'active';
+        const badge = row.retrying ? '重新准备中' : failed ? '失败' : cancelled ? '已取消' : completed ? '已完成'
+          : browserDownload ? row.requested ? '待确认保存' : '等待保存' : queued ? '排队中'
+          : row.saving || ready ? '保存中' : task?.phase === 'verifying' ? '校验中' : task?.phase === 'committing' ? '提交中'
+          : row.direction === 'download' ? task?.transport === 'direct' ? '下载中' : '准备中' : '上传中';
+        const waiting = working && row.startedAt && now - (row.progressAt || row.startedAt) > 15_000;
+        return <article className="node-transfer-card" key={row.key} data-state={state}>
           <div className="node-transfer-title"><span className="node-transfer-direction"><ToolIcon name={row.direction} /></span><strong title={row.name}>{row.name}</strong><span className="node-transfer-badge">{badge}</span></div>
           <div className="node-transfer-meta"><span>{row.direction === 'upload' ? '上传' : '下载'}{row.transport ? ` · ${row.transport === 'direct' ? '直连' : '中转'}` : ''}</span><span>{sizeText(size)}</span></div>
           <p className="node-transfer-message" role="status">{row.message}</p>
-          <progress aria-label={`${row.name} ${row.direction === 'download' ? '准备' : '上传'}进度`} max={100} value={task ? percent : failed || cancelled || queued ? 0 : undefined} />
-          <div className="node-transfer-numbers"><span>{sizeText(bytes)} / {sizeText(size)}</span><span>{task ? `${percent}%` : cancelled ? '已取消' : failed ? '失败' : queued ? '尚未开始' : '等待进度'}</span></div>
-          {row.startedAt && <p className="node-transfer-timing">{ready ? '准备耗时' : '已用时'} {elapsed(finished - row.startedAt)}{row.speed && size > 1024 ** 2 && task?.status === 'transferring' ? ` · ${sizeText(row.speed)}/秒` : ''}</p>}
+          {(!browserDownload || completed) && <>
+            <div className="node-transfer-progress" role="progressbar" aria-label={`${row.name} ${row.direction === 'download' ? '下载' : '上传'}进度`}
+              aria-valuenow={indeterminate ? undefined : percent} aria-valuetext={indeterminate ? row.message : undefined}
+              data-animating={working} data-indeterminate={Boolean(indeterminate)}><i style={indeterminate ? undefined : { width: `${percent}%` }} /></div>
+            <div className="node-transfer-numbers"><span>{sizeText(completed ? size : bytes)} / {sizeText(size)}</span>
+              {!cancelled && !failed && !queued && !indeterminate && <span>{percent}%</span>}</div>
+          </>}
+          {row.startedAt && <p className="node-transfer-timing">{browserDownload && !completed ? '准备耗时' : '已用时'} {elapsed(finished - row.startedAt)}{row.speed && size > 1024 ** 2 && task?.status === 'transferring' ? ` · ${sizeText(row.speed)}/秒` : ''}</p>}
           {waiting && <p className="node-transfer-waiting">仍在等待新的进度，已等待 {elapsed(now - (row.progressAt || row.startedAt!))}。可以查看详情或取消。</p>}
           {row.error && <p role="alert" className="node-tools-error">{row.error}</p>}
-          {task && <details className="node-transfer-details"><summary>任务详情</summary><dl><dt>传输方式</dt><dd>{task.transport === 'direct' ? '直连' : '中转'}</dd><dt>节点路径</dt><dd>{task.path}</dd><dt>任务编号</dt><dd><code>{task.id}</code><CopyTaskId id={task.id} /></dd><dt>当前阶段</dt><dd>{task.transport === 'direct' && task.phase === 'node-download' ? '节点 → 电脑' : task.transport === 'direct' && task.phase === 'node-upload' ? '电脑 → 节点' : localPending ? '等待本地保存提交' : completed && row.direction === 'download' ? '本地保存完成' : phaseLabels[task.phase]}</dd><dt>{task.transport === 'direct' ? '接收端确认' : '服务器确认'}</dt><dd>{sizeText(task.offset)} / {sizeText(task.size)}</dd></dl></details>}
+          {task && <details className="node-transfer-details"><summary>任务详情</summary><dl><dt>传输方式</dt><dd>{task.transport === 'direct' ? '直连' : '中转'}</dd><dt>节点路径</dt><dd>{task.path}</dd><dt>任务编号</dt><dd><code>{task.id}</code><CopyTaskId id={task.id} /></dd><dt>当前阶段</dt><dd>{row.browserSaved ? '已手动确认保存' : completed && row.direction === 'download' ? '本地保存完成' : row.saving ? '正在提交本地文件' : browserDownload && row.requested ? '由浏览器下载列表管理' : task.transport === 'direct' && task.phase === 'node-download' ? '节点 → 电脑' : task.transport === 'direct' && task.phase === 'node-upload' ? '电脑 → 节点' : phaseLabels[task.phase]}</dd><dt>{task.transport === 'direct' ? '接收端确认' : '服务器确认'}</dt><dd>{sizeText(task.offset)} / {sizeText(task.size)}</dd></dl></details>}
           <div className="node-transfer-actions">
             {row.directFailure && onRetry && <><button type="button" className="node-tool-button" onClick={() => onRetry(row, 'direct')}>重试直连</button><button type="button" className="node-tool-button" onClick={() => onRetry(row, 'relay')}>改用中转</button><button type="button" className="node-tool-text-button" onClick={() => onCancel(row)}>取消</button></>}
-            {ready && task.transport !== 'direct' && <button type="button" className="node-tool-button node-tool-button-primary" onClick={() => onDownload(row.key, task.id)}><ToolIcon name="download" />{row.requested ? '再次下载' : '保存到电脑'}</button>}
-            {!ended.has(task?.status || '') && !row.error && !cancelled && <button type="button" className="node-tool-text-button" onClick={() => onCancel(row)}>{ready ? '取消下载' : '取消'}</button>}
+            {completed && row.direction === 'upload' && task && <button type="button" className="node-tool-button" onClick={() => onLocate(task.path)}><ToolIcon name="search" />定位文件</button>}
+            {browserDownload && !failed && !cancelled && <>
+              {row.requested && !completed && <button type="button" className="node-tool-button" onClick={() => onConfirmSaved(row.key)}>我已确认保存</button>}
+              <button type="button" className="node-tool-button node-tool-button-primary" onClick={() => onDownload(row.key, task.id)}><ToolIcon name="download" />{row.requested ? '再次下载' : '保存到电脑'}</button>
+            </>}
+            {!transferFinished(row) && !row.retrying && <button type="button" className="node-tool-text-button" onClick={() => onCancel(row)}>{browserDownload ? '取消下载' : '取消'}</button>}
           </div>
         </article>;
       })}
     </div>
-    <footer className="node-transfer-footer"><span>传输期间请保持本页打开</span><details><summary>传输说明</summary><p>关闭或刷新本页会结束未完成任务。直连下载进度显示在本页；中转下载的保存进度在浏览器下载列表查看。直连失败需确认后才能改用中转，并从头传输。</p></details></footer>
+    <footer className="node-transfer-footer"><span>传输期间请保持本页打开</span><details><summary>传输说明</summary><p>关闭或刷新本页可能中断传输。浏览器接管的下载请在浏览器下载列表确认保存结果。直连失败后可以确认改用中转，从头传输。</p></details></footer>
   </aside>;
 }

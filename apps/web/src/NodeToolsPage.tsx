@@ -59,6 +59,12 @@ interface DownloadBatch { items: DownloadItem[]; directory: LocalDirectoryHandle
 interface DeleteSelection {
   directory: string; directoryIdentity: string; entries: Array<NodeFileEntry & { deleteIdentity: string }>;
 }
+interface FileNotice {
+  message: string;
+  value?: string;
+  failed?: boolean;
+  anchor?: DOMRect;
+}
 function downloadable(entry: NodeFileEntry): boolean { return entry.type === 'file' || entry.linkType === 'file'; }
 const doneStates = new Set(['completed', 'failed', 'cancelled']);
 const phaseText: Record<NodeFileTaskView['phase'], string> = { 'browser-upload': '正在上传到服务器', 'node-upload': '正在写入节点', 'node-download': '正在准备下载', verifying: '正在校验文件', committing: '正在提交节点文件', ready: '准备完成', completed: '已上传到节点' };
@@ -66,7 +72,7 @@ const linkedFilePath = () => new URLSearchParams(window.location.hash.slice(1)).
 function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: string; name: string; workspace: Workspace | null; workspaceRequested: boolean }) {
   const [client, setClient] = useState<FilePageApi | null>(null); const [connectionStatus, setConnectionStatus] = useState('正在建立文件页面…');
   const [directory, setDirectory] = useState<NodeDirectory | null>(null); const [pathInput, setPathInput] = useState(''); const [loading, setLoading] = useState(false);
-  const currentDirectory = useRef<NodeDirectory | null>(null); const refreshTimer = useRef<number | null>(null);
+  const currentDirectory = useRef<NodeDirectory | null>(null);
   const pathEditRevision = useRef(0); const pathDirty = useRef(false); const browseAbort = useRef<AbortController | null>(null);
   const [linkedPath, setLinkedPath] = useState(linkedFilePath);
   const focusedRow = useRef<HTMLTableRowElement>(null);
@@ -75,6 +81,9 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
   const [createInDirectory, setCreateInDirectory] = useState<string | null>(null);
   const [deleteSelection, setDeleteSelection] = useState<DeleteSelection | null>(null);
   const [feedback, setFeedback] = useState<{ message: string; failed?: boolean } | null>(null);
+  const [notice, setNotice] = useState<FileNotice | null>(null);
+  const noticeElement = useRef<HTMLDivElement>(null);
+  const copyRequest = useRef(0);
   const [error, setError] = useState(''); const [rows, setRows] = useState<Row[]>([]); const rowsRef = useRef<Row[]>([]);
   const [workspaceNotice, setWorkspaceNotice] = useState(workspaceRequested && !workspace ? '该工作空间不存在，已打开节点默认目录。' : '');
   const [batch, setBatch] = useState<UploadBatch | null>(null); const [busy, setBusy] = useState(false); const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -88,6 +97,9 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
   const retrying = useRef(new Set<string>());
   const [fallback, setFallback] = useState<Row | null>(null); const [downloadBatch, setDownloadBatch] = useState<DownloadBatch | null>(null);
   const [leaveConfirm, setLeaveConfirm] = useState(false);
+  const confirmedLeave = useRef(false);
+  const unfinished = rows.filter(row => !transferFinished(row));
+  const shouldWarnBeforeLeaving = unfinished.length > 0;
   const alive = useRef(true); const listRevision = useRef(0); const queue = useRef(Promise.resolve()); const fileInput = useRef<HTMLInputElement>(null);
   useEffect(() => { currentDirectory.current = directory; }, [directory]);
   useLayoutEffect(() => { focusedRow.current?.scrollIntoView({ block: 'nearest' }); }, [directory?.focusedFile]);
@@ -96,6 +108,37 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
     const timer = window.setTimeout(() => setFeedback(null), 3000);
     return () => window.clearTimeout(timer);
   }, [feedback]);
+  useLayoutEffect(() => {
+    const element = noticeElement.current;
+    const anchor = notice?.anchor;
+    if (!element || !anchor) return;
+    const position = () => {
+      const margin = 8;
+      const left = Math.max(margin, Math.min(anchor.left, window.innerWidth - element.offsetWidth - margin));
+      const below = anchor.bottom + margin;
+      const top = below + element.offsetHeight <= window.innerHeight - margin ? below : anchor.top - element.offsetHeight - margin;
+      element.style.left = `${left}px`;
+      element.style.top = `${Math.max(margin, Math.min(top, window.innerHeight - element.offsetHeight - margin))}px`;
+    };
+    position();
+    window.addEventListener('resize', position);
+    return () => window.removeEventListener('resize', position);
+  }, [notice]);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), notice.failed ? 6000 : 3500);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+  useLayoutEffect(() => {
+    if (!shouldWarnBeforeLeaving) return;
+    const confirmLeaving = (event: BeforeUnloadEvent) => {
+      if (confirmedLeave.current || rowsRef.current.every(transferFinished)) return;
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', confirmLeaving);
+    return () => window.removeEventListener('beforeunload', confirmLeaving);
+  }, [shouldWarnBeforeLeaving]);
   useEffect(() => {
     const updatePath = () => setLinkedPath(linkedFilePath());
     window.addEventListener('hashchange', updatePath);
@@ -113,7 +156,7 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
           next.speed = (offset - previous.offset) / Math.max(0.001, (now - previous.at) / 1000);
           next.measurement = { at: now, offset, phase: changes.task.phase }; next.progressAt = now;
         }
-        if (doneStates.has(changes.task.status) || changes.task.status === 'ready') next.finishedAt ??= now;
+        if (doneStates.has(changes.task.status) || (changes.task.status === 'ready' && !next.saveToFile)) next.finishedAt ??= now;
       }
       if (changes.error || changes.message === '已取消') next.finishedAt ??= now;
       return next;
@@ -126,7 +169,6 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
       active = false; alive.current = false;
       browseAbort.current?.abort();
       if (reconnect !== null) window.clearTimeout(reconnect);
-      if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current);
       rowsRef.current.forEach((row) => row.controller.abort());
       direct.current?.close(false); direct.current = null;
       if (socket?.readyState === WebSocket.OPEN) socket.send('{"action":"close"}'); socket?.close();
@@ -159,8 +201,12 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
     return () => { window.removeEventListener('pagehide', stop); stop(); };
   }, [nodeId]);
   useEffect(() => { if (client && direct.current) void direct.current.probe(); }, [client]);
-  const browse = useCallback(async (target: string, { cursor = 0, preserveSelection = false, preserveInput = false, defaultOnFailure = false, resolveFile = false } = {}) => {
+  const browse = useCallback(async (target: string, options: {
+    cursor?: number; preserveSelection?: boolean; preserveInput?: boolean; defaultOnFailure?: boolean;
+    resolveFile?: boolean; uploadedPaths?: readonly string[];
+  } = {}) => {
     if (!client) return;
+    const { cursor = 0, preserveSelection = false, preserveInput = false, defaultOnFailure = false, resolveFile = false, uploadedPaths = [] } = options;
     browseAbort.current?.abort();
     const controller = new AbortController(); browseAbort.current = controller;
     const signal = controller.signal;
@@ -168,7 +214,7 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
     const revision = ++listRevision.current; setLoading(true); setError('');
     try {
       const previousDirectory = currentDirectory.current;
-      const focusedPath = preserveSelection && previousDirectory?.path === target ? previousDirectory.focusedFile?.path : undefined;
+      const focusedPath = uploadedPaths[0] ?? (preserveSelection && previousDirectory?.path === target ? previousDirectory.focusedFile?.path : undefined);
       const input = focusedPath ?? target;
       const resolveInput = resolveFile || Boolean(focusedPath);
       let result: NodeDirectory;
@@ -184,12 +230,18 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
           if (alive.current && revision === listRevision.current) setWorkspaceNotice(`无法打开工作空间“${workspace?.name}”，已打开节点默认目录。${reason.message}`);
         } else throw reason;
       }
-      while (preserveSelection && !cursor && previousDirectory?.path === result.path && result.entries.length < previousDirectory.entries.length && result.nextCursor !== null) {
+      const pendingPaths = new Set(uploadedPaths);
+      if (uploadedPaths.length && previousDirectory?.focusedFile) pendingPaths.add(previousDirectory.focusedFile.path);
+      for (const entry of result.entries) pendingPaths.delete(entry.path);
+      if (result.focusedFile) pendingPaths.delete(result.focusedFile.path);
+      while (preserveSelection && !cursor && previousDirectory?.path === result.path && result.nextCursor !== null
+        && (result.entries.length < previousDirectory.entries.length || pendingPaths.size > 0)) {
         if (!alive.current || revision !== listRevision.current) return;
         const nextCursor = result.nextCursor;
         const next = (await client.list(result.path, nextCursor, false, signal)).directory;
         if (next.nextCursor !== null && next.nextCursor <= nextCursor) throw new Error('目录分页位置无效，请重新读取目录');
         result = { ...result, nextCursor: next.nextCursor, entries: [...result.entries, ...next.entries] };
+        for (const entry of next.entries) pendingPaths.delete(entry.path);
         if (!next.entries.length) break;
       }
       if (!alive.current || revision !== listRevision.current) return;
@@ -201,8 +253,8 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
       if (!cursor) setSelected(old => {
         const focused = result.focusedFile?.path;
         if (!preserveSelection) return new Set(focused ? [focused] : []);
-        const paths = new Set(result.entries.filter(entry => old.has(entry.path)).map(entry => entry.path));
-        if (focused && old.has(focused)) paths.add(focused);
+        const paths = new Set(result.entries.filter(entry => old.has(entry.path) || uploadedPaths.includes(entry.path)).map(entry => entry.path));
+        if (focused && (old.has(focused) || uploadedPaths.includes(focused))) paths.add(focused);
         return paths;
       });
     } catch (reason) { if (alive.current && revision === listRevision.current) setError(formatErrorMessage(reason, '浏览目录')); }
@@ -219,23 +271,27 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
       void browse(linkedPath, { resolveFile: true, preserveInput });
     } else void browse(workspace?.path ?? '', { defaultOnFailure: Boolean(workspace), preserveInput });
   }, [client, browse, linkedPath, workspace]);
-  function scheduleDirectoryRefresh(target: string) {
-    if (currentDirectory.current?.path !== target) return;
-    if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current);
-    refreshTimer.current = window.setTimeout(() => {
-      refreshTimer.current = null;
-      if (alive.current && !browseAbort.current && currentDirectory.current?.path === target) void browse(target, { preserveSelection: true });
-    }, 150);
+  function revealUploads(paths: string[]) {
+    const first = paths[0];
+    if (!first || !alive.current) return;
+    const directoryPath = first.slice(0, first.lastIndexOf('/')) || '/';
+    const canReveal = !browseAbort.current && currentDirectory.current?.path === directoryPath;
+    setNotice({
+      message: paths.length === 1 ? '上传成功' : `已上传 ${paths.length} 个文件`,
+      value: paths.length === 1 ? first.slice(first.lastIndexOf('/') + 1) : undefined,
+    });
+    if (canReveal) void browse(directoryPath, { preserveSelection: true, uploadedPaths: paths });
   }
   function toggleSelected(filePath: string) {
     setSelected(old => { const next = new Set(old); next.has(filePath) ? next.delete(filePath) : next.add(filePath); return next; });
   }
-  async function copyEntry(value: string, field: '名称' | '绝对路径') {
+  async function copyEntry(value: string, field: '文件名' | '文件夹名' | '绝对路径', anchor: DOMRect) {
+    const request = ++copyRequest.current;
     try {
       await copyToClipboard(value);
-      if (alive.current) setFeedback({ message: `已复制${field}` });
+      if (alive.current && request === copyRequest.current) setNotice({ message: `已复制${field}`, value, anchor });
     } catch {
-      if (alive.current) setFeedback({ message: `无法复制${field}，请检查浏览器的剪贴板权限`, failed: true });
+      if (alive.current && request === copyRequest.current) setNotice({ message: `无法复制${field}，请检查浏览器的剪贴板权限`, value, anchor, failed: true });
     }
   }
   function clearFinishedTransfers() {
@@ -282,6 +338,7 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
   function startUploads(plan: UploadBatch, overwrite: boolean) {
     if (!client) return;
     const apiClient = client; setBatch(null);
+    const uploaded: string[] = [];
     plan.files.forEach((file, index) => {
       const row = addRow(file.name, 'upload', file.size);
       row.transport = plan.transport; update(row.key, { transport: plan.transport });
@@ -291,33 +348,31 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
         const { task, token } = await retry(() => apiClient.upload(plan.planId, index, overwrite, row.controller.signal, plan.transport), row); update(row.key, { task });
         if (plan.transport === 'direct') {
           await direct.current!.upload(task, token!, file, row.controller.signal, (offset) => update(row.key, { task: { ...task, offset, agentOffset: offset }, message: '正在直连上传到节点' }));
-          const result = await waitForTask(apiClient, row, task.id);
-          if (result.status !== 'completed') throw taskError(result, '节点文件未成功写入');
-          update(row.key, { message: '已上传到节点' });
-          scheduleDirectoryRefresh(plan.targets[index]!.path.slice(0, plan.targets[index]!.path.lastIndexOf('/')) || '/'); return;
+        } else {
+          const hash = sha256.create();
+          for (let offset = 0; offset < file.size; offset += NODE_FILE_CHUNK_BYTES) {
+            row.controller.signal.throwIfAborted();
+            const bytes = new Uint8Array(await file.slice(offset, Math.min(file.size, offset + NODE_FILE_CHUNK_BYTES)).arrayBuffer());
+            hash.update(bytes); const chunkHash = bytesToHex(sha256(bytes));
+            await retry(async () => {
+              const current = (await apiClient.task(task.id, row.controller.signal)).task;
+              if (doneStates.has(current.status)) throw new Error(current.error || '文件任务已结束');
+              if (current.offset === offset + bytes.length) { update(row.key, { task: current }); return; }
+              if (current.offset !== offset) throw new Error('服务器确认位置不一致');
+              await apiClient.chunk(task.id, offset, bytes, chunkHash, row.controller.signal);
+              update(row.key, { task: { ...current, offset: offset + bytes.length }, message: '正在上传到服务器' });
+            }, row);
+          }
+          const finalHash = bytesToHex(hash.digest());
+          await retry(() => apiClient.finalize(task.id, finalHash, row.controller.signal), row);
         }
-        const hash = sha256.create();
-        for (let offset = 0; offset < file.size; offset += NODE_FILE_CHUNK_BYTES) {
-          row.controller.signal.throwIfAborted();
-          const bytes = new Uint8Array(await file.slice(offset, Math.min(file.size, offset + NODE_FILE_CHUNK_BYTES)).arrayBuffer());
-          hash.update(bytes); const chunkHash = bytesToHex(sha256(bytes));
-          await retry(async () => {
-            const current = (await apiClient.task(task.id, row.controller.signal)).task;
-            if (doneStates.has(current.status)) throw new Error(current.error || '文件任务已结束');
-            if (current.offset === offset + bytes.length) { update(row.key, { task: current }); return; }
-            if (current.offset !== offset) throw new Error('服务器确认位置不一致');
-            await apiClient.chunk(task.id, offset, bytes, chunkHash, row.controller.signal);
-            update(row.key, { task: { ...current, offset: offset + bytes.length }, message: '正在上传到服务器' });
-          }, row);
-        }
-        const finalHash = bytesToHex(hash.digest());
-        await retry(() => apiClient.finalize(task.id, finalHash, row.controller.signal), row);
         const result = await waitForTask(apiClient, row, task.id);
-        if (result.status !== 'completed') throw new Error(result.error || '节点文件未成功写入');
+        if (result.status !== 'completed') throw taskError(result, '节点文件未成功写入');
         update(row.key, { message: '已上传到节点' });
-        scheduleDirectoryRefresh(plan.targets[index]!.path.slice(0, plan.targets[index]!.path.lastIndexOf('/')) || '/');
+        uploaded.push(result.path);
       });
     });
+    void queue.current.then(() => revealUploads(uploaded));
   }
   async function chooseUploads(files: File[], transport = uploadChoice.current, targetDirectory = directory?.path) {
     if (!client || !directory || !files.length) return;
@@ -375,7 +430,7 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
     const apiClient = client;
     items.forEach((original) => {
       const item = { ...original }; const row = addRow(item.name, 'download', item.size);
-      row.transport = transport; update(row.key, { transport });
+      row.transport = transport; update(row.key, { transport, saveToFile: Boolean(item.handle || localPlan) });
       retries.current.set(row.key, async (mode) => { startDownloads([item], mode, item.handle ? undefined : localPlan); });
       enqueue(row, async () => {
         if (transport === 'direct' && !direct.current?.available) throw new DirectConnectionError();
@@ -413,12 +468,12 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
           work.signal.throwIfAborted();
           const current = (await apiClient.task(result.id, work.signal)).task;
           if (current.status !== 'ready' || current.sha256 !== checksum) throw new Error(current.error || '下载授权已失效');
-          update(row.key, { message: '正在完成本地保存' });
+          update(row.key, { saving: true, message: '正在完成本地保存' });
           await stream!.close(); committed = true;
+          update(row.key, { task: { ...result, status: 'completed', phase: 'completed' }, saving: false, message: '已保存到电脑', finishedAt: Date.now() });
           try { item.identity = localIdentity(await item.handle!.getFile()); } catch { /* close has already committed the file */ }
-          // Once close commits the user's file, a lost status reply must not offer a duplicate transfer.
-          if (transport === 'direct') { try { result = (await apiClient.saved(result.id, checksum, work.signal)).task; } catch { result = { ...result, status: 'completed', phase: 'completed' }; } }
-          update(row.key, { task: { ...result, status: 'completed', phase: 'completed' }, message: '已保存到电脑', finishedAt: Date.now() });
+          // The local file has committed even if the control plane misses the acknowledgement.
+          if (transport === 'direct') await apiClient.saved(result.id, checksum, work.signal).catch(() => undefined);
         } finally {
           work.abort(); row.controller.signal.removeEventListener('abort', abort);
           if (stream && !committed) await stream.abort().catch(() => undefined);
@@ -434,7 +489,11 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
       if (row.task) {
         let task = (await client.cancel(row.task.id)).task;
         if (!doneStates.has(task.status)) task = await waitForTask(client, { ...row, controller: new AbortController() }, task.id);
-        if (task.status === 'completed') { update(row.key, { task, message: '已上传到节点', error: '' }); return; }
+        if (task.status === 'completed') {
+          update(row.key, { task, message: '已上传到节点', error: '' });
+          if (row.direction === 'upload') revealUploads([task.path]);
+          return;
+        }
         if (task.error?.includes('提交结果不确定')) throw new Error('请先检查节点目标文件，提交结果不确定时不重新上传');
         if (task.transport === 'direct') {
           update(row.key, { message: '正在等待旧直连任务释放文件' }); const deadline = Date.now() + 15_000;
@@ -453,7 +512,7 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
   function requestDownload(key: string, id: string) {
     const anchor = document.createElement('a'); anchor.href = `${API_URL}/api/node-tools/tasks/${id}/content`; anchor.download = ''; anchor.style.display = 'none';
     document.body.appendChild(anchor); anchor.click(); anchor.remove();
-    update(key, { requested: true, message: '已请求浏览器下载，请在 Chrome 下载栏查看进度' });
+    update(key, { requested: true, browserSaved: false, message: '已交给浏览器下载，请在浏览器下载列表查看进度并确认保存' });
   }
   async function cancelRow(row: Row) {
     row.controller.abort();
@@ -548,7 +607,8 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
           {entries.map(entry => {
             const isFolder = entry.type === 'directory' || entry.linkType === 'directory';
             const selectable = downloadable(entry) || Boolean(deleteSupported && directory?.deleteIdentity && entry.deleteIdentity);
-            const nameLabel = isFolder ? '复制文件夹名' : '复制文件名';
+            const nameField = isFolder ? '文件夹名' : '文件名';
+            const nameLabel = `复制${nameField}`;
             return <tr key={entry.path} ref={entry.path === directory?.focusedFile?.path ? focusedRow : undefined} aria-selected={selected.has(entry.path)}
               onClick={event => { if (selectable && !(event.target as Element).closest('button, input')) toggleSelected(entry.path); }}>
               <td className="node-file-check">{selectable && <input type="checkbox" aria-label={`选择 ${entry.name}`}
@@ -560,9 +620,9 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
                   : <span title={entry.path}>{entry.name}</span>}
                 <div className="node-file-copy-actions">
                   <button type="button" className="node-tool-button node-tool-button-ghost" title={nameLabel} aria-label={`${nameLabel} ${entry.name}`}
-                    onClick={() => void copyEntry(entry.name, '名称')}><ToolIcon name="copy" /></button>
+                    onClick={event => void copyEntry(entry.name, nameField, event.currentTarget.getBoundingClientRect())}><ToolIcon name="copy" /></button>
                   <button type="button" className="node-tool-button node-tool-button-ghost" title="复制绝对路径" aria-label={`复制绝对路径 ${entry.name}`}
-                    onClick={() => void copyEntry(entry.path, '绝对路径')}><ToolIcon name="link" /></button>
+                    onClick={event => void copyEntry(entry.path, '绝对路径', event.currentTarget.getBoundingClientRect())}><ToolIcon name="link" /></button>
                 </div>
               </div></td>
               <td className="node-file-type">{entry.type === 'symlink' ? `软链接（${{ file: '文件', directory: '目录', other: '特殊文件', unavailable: '不可访问' }[entry.linkType || 'unavailable']}）` : { directory: '目录', file: '文件', other: '特殊文件' }[entry.type]}</td>
@@ -574,9 +634,14 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
         <footer className="node-file-browser-footer"><span>{selected.size ? <>{selected.size} 项已选 <button type="button" className="node-tool-text-button" onClick={() => setSelected(new Set())}>取消选择</button></> : '点击文件选择，点击文件夹进入目录'}</span>{directory?.nextCursor !== null && directory?.nextCursor !== undefined && <button type="button" className="node-tool-text-button" disabled={loading} onClick={() => void browse(directory.path, { cursor: directory.nextCursor! })}>加载更多</button>}</footer>
       </section>
       <div className="node-files-sidebar"><DirectDiagnosticsPanel status={directStatus + (directReady && !canSaveDirect(downloadCount > 1) ? '；当前浏览器不支持直连保存，上传仍可直连' : '')} ready={directReady} report={directReport} onProbe={() => void direct.current?.probe()} probeDisabled={!client || !direct.current || rows.some(row => row.transport === 'direct' && !row.error && row.startedAt && !doneStates.has(row.task?.status || '') && row.task?.status !== 'ready')} />
-        <TransferPanel rows={rows} onCancel={row => void cancelRow(row)} onDownload={requestDownload} onClearFinished={clearFinishedTransfers} onRetry={(row, transport) => { if (transport === 'relay') setFallback(row); else void retryTransfer(row, transport); }} />
+        <TransferPanel rows={rows} onCancel={row => void cancelRow(row)} onDownload={requestDownload} onClearFinished={clearFinishedTransfers}
+          onConfirmSaved={key => update(key, { browserSaved: true, message: '已确认保存到电脑', finishedAt: Date.now() })}
+          onLocate={path => void browse(path, { resolveFile: true })}
+          onRetry={(row, transport) => { if (transport === 'relay') setFallback(row); else void retryTransfer(row, transport); }} />
       </div>
     </div>
+    {notice && <div ref={noticeElement} className="node-file-notice" data-anchored={Boolean(notice.anchor)} data-failed={Boolean(notice.failed)}
+      role={notice.failed ? 'alert' : 'status'}><strong>{notice.message}</strong>{notice.value && <bdi>{notice.value}</bdi>}</div>}
     {createInDirectory && client && <CreateDirectoryDialog directory={createInDirectory} onCancel={() => setCreateInDirectory(null)} onCreate={async name => {
       await client.mkdir(createInDirectory, name);
       if (!alive.current) return;
@@ -605,6 +670,14 @@ function FilesPage({ nodeId, name, workspace, workspaceRequested }: { nodeId: st
     {batch && <FileConfirmDialog title="确认整批覆盖" onCancel={() => setBatch(null)} actions={<><button type="button" autoFocus className="node-tool-button" onClick={() => setBatch(null)}>取消整批</button><button type="button" className="node-tool-button node-tool-button-primary" onClick={() => startUploads(batch, true)}>确认覆盖并上传整批</button></>}><p>以下同名文件将被覆盖，其他文件一同上传。传输期间请避免编辑这些目标文件。</p><ul>{batch.targets.filter(target => target.existing).map(target => <li key={target.path}>{target.path}</li>)}</ul></FileConfirmDialog>}
     {downloadBatch && <FileConfirmDialog title="确认本地整批覆盖" onCancel={() => setDownloadBatch(null)} actions={<><button type="button" autoFocus className="node-tool-button" onClick={() => setDownloadBatch(null)}>取消整批</button><button type="button" className="node-tool-button node-tool-button-primary" onClick={() => startDirectoryDownloads(downloadBatch)}>确认覆盖并下载整批</button></>}><p>以下本地同名文件将被覆盖，其他文件保存到同一目录。写入前会再次检查文件是否变化。</p><ul>{[...downloadBatch.existing.keys()].map(name => <li key={name}>{name}</li>)}</ul></FileConfirmDialog>}
     {fallback && <FileConfirmDialog title="确认改用中转" onCancel={() => setFallback(null)} actions={<><button type="button" autoFocus className="node-tool-button" onClick={() => setFallback(null)}>返回</button><button type="button" className="node-tool-button node-tool-button-primary" onClick={() => void retryTransfer(fallback, 'relay')}>确认改用中转</button></>}><p>直连已中断。通过控制中心重新传输以下文件，将从头开始。</p><div className="node-file-confirm-file"><ToolIcon name={fallback.direction} /><strong>{fallback.name}</strong><span>{sizeText(fallback.size)}</span></div><p>{fallback.direction === 'download' ? '已选择的保存位置会继续使用。' : '上传会重新检查同名文件，覆盖前需要确认。'}</p></FileConfirmDialog>}
-    {leaveConfirm && <FileConfirmDialog title="离开文件管理？" onCancel={() => setLeaveConfirm(false)} actions={<><button type="button" autoFocus className="node-tool-button" onClick={() => setLeaveConfirm(false)}>继续传输</button><button type="button" className="node-tool-button node-tool-button-danger" onClick={() => window.location.assign('/')}>结束传输并离开</button></>}><p>当前还有未完成或尚未确认完成的文件传输。离开后会结束这些任务，已完成的文件会保留。</p>{rows.some(row => row.task?.status === 'ready' && row.task.transport !== 'direct') && <p>中转下载的保存进度由浏览器管理，请先在浏览器下载列表确认是否已完成。</p>}</FileConfirmDialog>}
+    {leaveConfirm && <FileConfirmDialog title="离开文件管理？" className="node-transfer-leave-dialog" titleIcon="warning" onCancel={() => setLeaveConfirm(false)}
+      actions={<><button type="button" autoFocus className="node-tool-button" onClick={() => setLeaveConfirm(false)}>{unfinished.length ? '继续传输' : '留在本页'}</button>
+        <button type="button" className="node-tool-button node-tool-button-danger" onClick={() => {
+          confirmedLeave.current = true;
+          window.location.assign('/');
+        }}>{unfinished.length ? '结束传输并离开' : '离开'}</button></>}>
+      {unfinished.length > 0 ? <p><strong>还有 {unfinished.length} 项传输未完成或未确认保存。</strong>离开可能中断传输，已保存的文件会保留。</p> : <p>传输已结束，可以离开。</p>}
+      {unfinished.some(row => row.task?.status === 'ready' && !row.saveToFile) && <p>请先在浏览器下载列表确认文件是否已保存。</p>}
+    </FileConfirmDialog>}
   </>;
 }

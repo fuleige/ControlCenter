@@ -123,6 +123,30 @@
 .node-file-copy-actions .node-tool-icon { width: 15px; height: 15px; }
 .node-files-feedback { margin: 0; padding: 8px 12px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .node-files-feedback.node-tools-error { color: var(--danger); }
+.node-file-notice {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 12;
+  display: grid;
+  gap: 4px;
+  width: max-content;
+  max-width: min(400px, calc(100vw - 16px));
+  max-height: calc(100dvh - 16px);
+  padding: 9px 12px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.node-file-notice[data-anchored=true] { right: auto; bottom: auto; }
+.node-file-notice strong { color: var(--success); }
+.node-file-notice[data-failed=true] strong { color: var(--danger); }
+.node-file-notice bdi { white-space: pre-wrap; }
 .node-file-type { width: 86px; color: var(--muted); font-size: 11px; }
 .node-file-size { width: 104px; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .node-file-date { width: 176px; color: var(--muted); font-size: 11px; white-space: nowrap; }
@@ -193,11 +217,19 @@
 .node-transfer-card[data-state=cancelled] .node-transfer-badge { color: var(--muted); background: var(--surface-hover); }
 .node-transfer-meta { display: flex; justify-content: space-between; gap: 8px; margin-top: 9px; color: var(--muted-light); font-size: 10px; }
 .node-transfer-message { margin: 9px 0; color: var(--muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
-.node-transfer-card progress { display: block; width: 100%; height: 5px; margin: 0 0 8px; border: 0; border-radius: 4px; overflow: hidden; accent-color: var(--accent); }
-.node-transfer-card progress::-webkit-progress-bar { background: light-dark(#edf1f8, var(--surface-subtle)); border-radius: 4px; }
-.node-transfer-card progress::-webkit-progress-value { border-radius: 4px; background: var(--accent-fill); transition: width .2s; }
-.node-transfer-card[data-state=done] progress::-webkit-progress-value { background: var(--success); }
-.node-transfer-card[data-state=failed] progress::-webkit-progress-value { background: var(--danger-fill); }
+.node-transfer-progress { height: 6px; margin: 0 0 8px; border-radius: 4px; overflow: hidden; background: light-dark(#edf1f8, var(--surface-subtle)); }
+.node-transfer-progress i { display: block; height: 100%; border-radius: inherit; background: var(--accent-fill); transition: width .2s; }
+.node-transfer-progress[data-animating=true] i {
+  background-image: repeating-linear-gradient(115deg, transparent 0 5px, rgb(255 255 255 / 20%) 5px 10px);
+  background-size: 12px 100%;
+  animation: node-transfer-stripes .8s linear infinite;
+}
+.node-transfer-progress[data-indeterminate=true] i { width: 32%; animation: node-transfer-sweep 1.35s ease-in-out infinite; }
+.node-transfer-card[data-state=done] .node-transfer-progress i { background: var(--success); }
+.node-transfer-card[data-state=failed] .node-transfer-progress i { background: var(--danger-fill); }
+@keyframes node-transfer-stripes { to { background-position-x: 12px; } }
+@keyframes node-transfer-sweep { from { transform: translateX(-100%); } to { transform: translateX(315%); } }
+@media (prefers-reduced-motion: reduce) { .node-transfer-progress i { animation: none !important; transition: none; } }
 .node-transfer-numbers { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .node-transfer-timing { margin: 7px 0 0; color: var(--muted-light); font-size: 10px; font-variant-numeric: tabular-nums; }
 .node-transfer-waiting { margin: 9px 0; color: var(--warning); font-size: 11px; line-height: 1.6; }
@@ -221,6 +253,8 @@
 .node-transfer-footer p { max-height: 85px; margin: 8px 0 0; overflow: auto; }
 .node-file-confirm-dialog { width: min(540px, calc(100vw - 32px)); max-height: min(80dvh, 720px); margin: auto; padding: 0; overflow: auto; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); color: var(--text); box-shadow: var(--shadow-lg); }
 .node-file-confirm-dialog.terminal-end-confirm { width: min(380px, calc(100vw - 32px)); }
+.node-transfer-leave-dialog .node-dialog-title-icon { display: inline-grid; vertical-align: middle; margin-right: 9px; color: var(--danger); background: var(--danger-soft); }
+.node-transfer-leave-dialog .node-file-confirm-content strong { color: var(--text); }
 .node-file-confirm-dialog::backdrop { background: #15243870; backdrop-filter: blur(4px); }
 .node-file-confirm-dialog > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 20px 22px 14px; }
 .node-file-confirm-dialog h2 { margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -.02em; }

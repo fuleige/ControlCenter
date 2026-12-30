@@ -157,10 +157,24 @@ test('节点文件可复制名称和路径，删除文件和非空文件夹默�
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: harness.origin });
   await page.goto(`${harness.origin}/nodes/node/files#${new URLSearchParams({ path: directory })}`);
 
-  await page.getByRole('button', { name: '复制文件名 待删除文件 #?.txt' }).click();
+  const copyName = page.getByRole('button', { name: '复制文件名 待删除文件 #?.txt' });
+  await expect(copyName).toBeVisible();
+  const fileList = page.locator('.node-files-list');
+  const listBounds = await fileList.boundingBox();
+  await copyName.click();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(path.basename(report));
-  await page.getByRole('button', { name: '复制绝对路径 待删除文件 #?.txt' }).click();
+  const feedback = page.locator('.node-file-notice');
+  await expect(feedback).toContainText('已复制文件名');
+  await expect(feedback.locator('bdi')).toHaveText(path.basename(report));
+  const copyPath = page.getByRole('button', { name: '复制绝对路径 待删除文件 #?.txt' });
+  await copyPath.click();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(report);
+  await expect(feedback).toContainText('已复制绝对路径');
+  await expect(feedback.locator('bdi')).toHaveText(report);
+  expect(await fileList.boundingBox()).toEqual(listBounds);
+  const button = (await copyPath.boundingBox())!;
+  const notice = (await feedback.boundingBox())!;
+  expect(notice.y - button.y - button.height).toBe(8);
   await page.getByRole('button', { name: '复制文件夹名 待删除文件夹' }).click();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(path.basename(folder));
   await page.getByRole('button', { name: '复制绝对路径 待删除文件夹' }).click();
@@ -360,6 +374,15 @@ test('直连 Cloudflare STUN 实际公网候选与文件上传下载', async ({ 
 });
 test('直连上传和下载通过真实 DataChannel 与浏览器流式保存', async ({ page }) => {
   await installLocalPickers(page);
+  await page.addInitScript(() => {
+    const original = FileSystemWritableFileStream.prototype.close;
+    FileSystemWritableFileStream.prototype.close = async function () {
+      await new Promise<void>(resolve => {
+        (window as Window & { finishLocalSave?: () => void }).finishLocalSave = resolve;
+      });
+      return original.call(this);
+    };
+  });
   let relayChunks = 0;
   page.on('request', (request) => { if (request.url().includes('/chunks/')) relayChunks++; });
   await page.goto(`${harness.origin}/nodes/node/files`);
@@ -372,7 +395,14 @@ test('直连上传和下载通过真实 DataChannel 与浏览器流式保存', a
   await page.getByRole('button', { name: '刷新', exact: true }).click();
   await page.getByRole('checkbox', { name: '选择 直连完整性.bin' }).check();
   await page.getByRole('button', { name: '下载所选文件（1）' }).click();
+  const downloadProgress = page.getByRole('progressbar', { name: '直连完整性.bin 下载进度' });
+  await expect(downloadProgress).toHaveAttribute('aria-valuetext', '正在完成本地保存');
+  await expect(downloadProgress).toHaveAttribute('data-indeterminate', 'true');
+  await expect(downloadProgress).toHaveAttribute('data-animating', 'true');
+  await page.evaluate(() => (window as Window & { finishLocalSave?: () => void }).finishLocalSave?.());
   await expect(page.getByRole('status').filter({ hasText: '已保存到电脑' })).toBeVisible({ timeout: 30_000 });
+  await expect(downloadProgress).toHaveAttribute('aria-valuenow', '100');
+  await expect(downloadProgress).toHaveAttribute('data-animating', 'false');
   const saved = await page.evaluate(async () => { const file = await (await (await navigator.storage.getDirectory()).getFileHandle('直连完整性.bin')).getFile(); const hash = await crypto.subtle.digest('SHA-256', await file.arrayBuffer()); return { size: file.size, hash: Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('') }; });
   expect(saved.size).toBe(bytes.length); expect(saved.hash).toBe((await import('node:crypto')).createHash('sha256').update(bytes).digest('hex'));
   expect(relayChunks).toBe(0); expect(await readdir(path.join(harness.directory, 'stage'))).toEqual([]);
@@ -632,14 +662,18 @@ test('file page performs batch overwrite and native Chrome download', async ({ p
   expect(lostAck).toBe(true);
   expect(await readFile(path.join(harness.directory, '已有文件.txt'), 'utf8')).toBe('覆盖内容');
   expect(await readFile(path.join(harness.directory, '新文件.txt'), 'utf8')).toBe('新文件内容');
-  await page.getByRole('button', { name: '刷新', exact: true }).click();
+  await expect(page.getByRole('checkbox', { name: '选择 已有文件.txt', exact: true })).toBeChecked();
+  await expect(page.getByRole('checkbox', { name: '选择 新文件.txt', exact: true })).toBeChecked();
+  await page.getByRole('button', { name: '取消选择', exact: true }).click();
   await page.getByRole('checkbox', { name: '选择 新文件.txt', exact: true }).check();
   const downloadEvent = page.waitForEvent('download');
   await page.getByRole('button', { name: '下载所选文件（1）' }).click();
   const download = await downloadEvent;
   expect(download.suggestedFilename()).toBe('新文件.txt');
   const downloaded = await download.path(); expect(await readFile(downloaded!, 'utf8')).toBe('新文件内容');
-  await expect(page.getByRole('status').filter({ hasText: '已请求浏览器下载，请在 Chrome 下载栏查看进度' })).toBeVisible();
+  await expect(page.getByRole('status').filter({ hasText: '已交给浏览器下载' })).toBeVisible();
+  const nativeDownload = page.locator('.node-transfer-card').filter({ hasText: '待确认保存' });
+  await expect(nativeDownload.getByRole('progressbar')).toHaveCount(0);
   await expect(page.getByRole('button', { name: '再次下载' })).toBeVisible();
   await page.getByRole('button', { name: '清理已结束' }).click();
   await expect(page.locator('.node-transfer-card')).toHaveCount(1);
@@ -648,6 +682,10 @@ test('file page performs batch overwrite and native Chrome download', async ({ p
   const leave = page.getByRole('dialog', { name: '离开文件管理？' });
   await expect(leave).toContainText('浏览器下载列表');
   await leave.getByRole('button', { name: '继续传输' }).click();
+  await nativeDownload.getByRole('button', { name: '我已确认保存' }).click();
+  await expect(page.getByRole('status').filter({ hasText: '已确认保存到电脑' })).toBeVisible();
+  await page.getByRole('button', { name: '返回控制中心', exact: true }).click();
+  await expect(page).toHaveURL(harness.origin + '/');
 });
 test('real PTY renders vim and tmux, and closing one tab leaves another usable', async ({ context, page: second }) => {
   await second.goto(`${harness.origin}/nodes/node/terminal`);
@@ -1023,9 +1061,15 @@ test('file browser and transfers remain visible and scroll independently in a sh
     await last.getByRole('button', { name: '取消', exact: true }).click();
     await expect(last.getByRole('status')).toHaveText('已取消');
     await page.screenshot({ path: 'test-results/node-tools-short-window.png' });
+    const browserWarnings: string[] = [];
+    page.on('dialog', async dialog => { browserWarnings.push(dialog.type()); await dialog.dismiss(); });
+    await page.getByRole('button', { name: '返回控制中心', exact: true }).click();
+    await page.getByRole('button', { name: '结束传输并离开' }).click();
+    await expect(page).toHaveURL(harness.origin + '/');
+    expect(browserWarnings).toEqual([]);
   } finally {
     release();
-    await page.goto('about:blank');
+    await page.close();
   }
 });
 
@@ -1076,19 +1120,28 @@ test('有传输时返回控制中心先确认且可继续传输', async ({ page 
     await expect(page.getByRole('button', { name: '上传文件', exact: true })).toBeEnabled();
     await page.locator('input[type=file]').setInputFiles({ name: '保持传输.txt', mimeType: 'text/plain', buffer: Buffer.from('keep transferring') });
     await expect(page.locator('.node-transfer-card')).toHaveCount(1);
+    await expect(page.getByRole('progressbar', { name: '保持传输.txt 上传进度' })).toHaveAttribute('data-animating', 'true');
     await page.getByRole('button', { name: '返回控制中心', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: '离开文件管理？' });
     await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText('还有 1 项传输未完成');
     await expect(dialog.getByRole('button', { name: '继续传输' })).toBeFocused();
     await dialog.getByRole('button', { name: '继续传输' }).click();
     await expect(dialog).toHaveCount(0);
     await expect(page).toHaveURL(`${harness.origin}/nodes/node/files`);
+    const pendingClose = page.waitForEvent('dialog');
+    await page.close({ runBeforeUnload: true });
+    const browserWarning = await pendingClose;
+    expect(browserWarning.type()).toBe('beforeunload');
+    await browserWarning.dismiss();
+    expect(page.isClosed()).toBe(false);
     release();
     await expect(page.getByRole('status').filter({ hasText: '已上传到节点' })).toBeVisible();
+    await expect(page.getByRole('progressbar', { name: '保持传输.txt 上传进度' })).toHaveAttribute('data-animating', 'false');
     expect(await readFile(path.join(harness.directory, '保持传输.txt'), 'utf8')).toBe('keep transferring');
     await page.getByRole('button', { name: '返回控制中心', exact: true }).click();
     await expect(page).toHaveURL(harness.origin + '/');
-  } finally { release(); await page.goto('about:blank'); }
+  } finally { release(); await page.close(); }
 });
 
 test('文件上传完成自动刷新列表并保留选择和未提交的路径', async ({ page }) => {
@@ -1099,11 +1152,32 @@ test('文件上传完成自动刷新列表并保留选择和未提交的路径',
   await page.getByLabel('节点文件或目录路径').fill('/尚未打开的目录');
   await page.locator('input[type=file]').setInputFiles({ name: '自动刷新.txt', mimeType: 'text/plain', buffer: Buffer.from('automatic refresh') });
   await expect(page.getByRole('status').filter({ hasText: '已上传到节点' })).toBeVisible();
-  await expect(page.getByRole('checkbox', { name: '选择 自动刷新.txt' })).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: '选择 自动刷新.txt' })).toBeChecked();
+  await expect(page.locator('.node-file-notice')).toContainText('自动刷新.txt');
   await expect(existing).toBeChecked();
   await expect(page.getByLabel('节点文件或目录路径')).toHaveValue('/尚未打开的目录');
   expect(await readFile(path.join(harness.directory, '自动刷新.txt'), 'utf8')).toBe('automatic refresh');
   await page.screenshot({ path: '/tmp/controller-center-files-ui-after.png', fullPage: true });
+});
+
+test('上传到其他目录后可从传输记录定位文件', async ({ page }) => {
+  await mkdir(path.join(harness.directory, '另一个目录'));
+  const upload = Promise.withResolvers<void>();
+  await page.route('**/api/node-tools/tasks/*/chunks/*', async route => { await upload.promise; await route.continue(); });
+  try {
+    await page.goto(`${harness.origin}/nodes/node/files`);
+    await expect(page.getByRole('button', { name: '另一个目录', exact: true })).toBeVisible();
+    await page.locator('input[type=file]').setInputFiles({ name: '稍后定位.txt', mimeType: 'text/plain', buffer: Buffer.from('uploaded elsewhere') });
+    await expect(page.locator('.node-transfer-card')).toHaveCount(1);
+    await page.getByRole('button', { name: '另一个目录', exact: true }).click();
+    await expect(page.getByLabel('节点文件或目录路径')).toHaveValue(path.join(harness.directory, '另一个目录'));
+    upload.resolve();
+    await expect(page.getByRole('status').filter({ hasText: '已上传到节点' })).toBeVisible();
+    await expect(page.getByLabel('节点文件或目录路径')).toHaveValue(path.join(harness.directory, '另一个目录'));
+    await page.getByRole('button', { name: '定位文件', exact: true }).click();
+    await expect(page.getByRole('checkbox', { name: '选择 稍后定位.txt' })).toBeChecked();
+    await expect(page.getByLabel('节点文件或目录路径')).toHaveValue(harness.directory);
+  } finally { upload.resolve(); await page.close(); }
 });
 
 test('清理传输记录保留正在进行的任务', async ({ page }) => {
@@ -1124,7 +1198,7 @@ test('清理传输记录保留正在进行的任务', async ({ page }) => {
     release();
     await expect(page.getByRole('status').filter({ hasText: '已上传到节点' })).toBeVisible();
     expect(await readFile(path.join(harness.directory, '传输中.txt'), 'utf8')).toBe('active');
-  } finally { release(); await page.goto('about:blank'); }
+  } finally { release(); await page.close(); }
 });
 
 test('文件覆盖确认支持 Escape 和键盘焦点且不会提前传输', async ({ page }) => {
